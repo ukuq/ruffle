@@ -507,13 +507,12 @@ impl<'gc> Library<'gc> {
         }
 
         let mut result = vec![];
-        // First try to find any exactly matching fonts.
+        // First try to find exactly matching fonts in the configured order.
         for name in self.default_font_names.entry(name).or_default().clone() {
             let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
             if let Some(font) = self.get_or_load_exact_device_font(&query, ui, renderer, gc_context)
             {
                 result.push(font);
-                break; // TODO: Return multiple fonts when it's needed.
             }
         }
 
@@ -523,7 +522,6 @@ impl<'gc> Library<'gc> {
                 let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
                 if let Some(font) = self.device_fonts.find(&query) {
                     result.push(font);
-                    break; // TODO: Return multiple fonts when it's needed.
                 }
             }
         }
@@ -609,20 +607,70 @@ impl<'gc> Library<'gc> {
             .collect();
 
         if !fonts.is_empty() {
-            return fonts;
+            return self.with_default_sans_fallbacks(
+                fonts,
+                query.is_bold,
+                query.is_italic,
+                ui,
+                renderer,
+                gc_context,
+            );
         }
 
         // When the backend failed (or doesn't support sorting fonts), fall back
         // to loading one font only without sorting.
-        let font = self.get_or_load_device_font(
-            &query.name,
+        let mut fonts = self
+            .get_or_load_device_font(
+                &query.name,
+                query.is_bold,
+                query.is_italic,
+                ui,
+                renderer,
+                gc_context,
+            )
+            .map(|font| vec![font])
+            .unwrap_or_default();
+
+        fonts = self.with_default_sans_fallbacks(
+            fonts,
             query.is_bold,
             query.is_italic,
             ui,
             renderer,
             gc_context,
         );
-        font.map(|font| vec![font]).unwrap_or_default()
+
+        fonts
+    }
+
+    fn with_default_sans_fallbacks(
+        &mut self,
+        mut fonts: Vec<Font<'gc>>,
+        is_bold: bool,
+        is_italic: bool,
+        ui: &dyn UiBackend,
+        renderer: &mut dyn RenderBackend,
+        gc_context: &Mutation<'gc>,
+    ) -> Vec<Font<'gc>> {
+        let fallback_fonts = self.default_font(
+            DefaultFont::Sans,
+            is_bold,
+            is_italic,
+            ui,
+            renderer,
+            gc_context,
+        );
+
+        for fallback_font in fallback_fonts {
+            if !fonts
+                .iter()
+                .any(|font| font.descriptor() == fallback_font.descriptor())
+            {
+                fonts.push(fallback_font);
+            }
+        }
+
+        fonts
     }
 
     pub fn get_or_sort_device_fonts(
