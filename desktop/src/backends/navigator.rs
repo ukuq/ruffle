@@ -88,6 +88,8 @@ pub struct DesktopNavigatorInterface {
 
     filesystem_access_mode: FilesystemAccessMode,
 
+    seer2_virtual_movie: bool,
+
     allow_list: PathAllowList,
 }
 
@@ -97,12 +99,14 @@ impl DesktopNavigatorInterface {
         event_loop: EventLoopProxy<RuffleEvent>,
         initial_allow_list: PathAllowList,
         filesystem_access_mode: FilesystemAccessMode,
+        seer2_virtual_movie: bool,
     ) -> Self {
         Self {
             preferences,
             event_loop: Arc::new(Mutex::new(event_loop)),
             allow_list: initial_allow_list,
             filesystem_access_mode,
+            seer2_virtual_movie,
         }
     }
 
@@ -186,6 +190,13 @@ impl NavigatorInterface for DesktopNavigatorInterface {
     }
 
     async fn confirm_socket(&self, host: &str, port: u16) -> bool {
+        // A movie loaded through Seer2's virtual host opens sockets to its real
+        // game servers. The destination host is therefore not seer2.client.
+        if self.seer2_virtual_movie {
+            tracing::info!("Allowing Seer2 game socket to {host}:{port}");
+            return true;
+        }
+
         let (notifier, receiver) = oneshot::channel();
         let _ = self
             .event_loop
