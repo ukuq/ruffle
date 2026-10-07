@@ -28,6 +28,7 @@ const LEGACY_UPSTREAM: &str = "http://seer2.61.com/";
 const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const CACHE_PRUNE_INTERVAL_WRITES: usize = 64;
 const MAX_NETWORK_RECORDS: usize = 2_000;
+const MAX_DERIVED_CACHE_KEYS: usize = 1_024;
 const FLASH_POLICY_DATA: &str = concat!(
     r#"<?xml version="1.0"?>"#,
     r#"<!DOCTYPE cross-domain-policy SYSTEM "#,
@@ -1012,22 +1013,66 @@ fn response_modified_time(response: &reqwest::Response) -> Option<SystemTime> {
         .and_then(|value| httpdate::parse_http_date(value).ok())
 }
 
+#[derive(Default)]
+struct DerivedCacheKeys {
+    entries: VecDeque<(String, [u8; 24])>,
+}
+
+impl DerivedCacheKeys {
+    fn get(&mut self, url_path: &str) -> Option<[u8; 24]> {
+        let index = self.entries.iter().position(|(path, _)| path == url_path)?;
+        let entry = self.entries.remove(index)?;
+        let key = entry.1;
+        self.entries.push_back(entry);
+        Some(key)
+    }
+
+    fn insert(&mut self, url_path: &str, key: [u8; 24]) {
+        // Another reader may have derived this key while our lock was released.
+        if self.get(url_path).is_some() {
+            return;
+        }
+        if self.entries.len() >= MAX_DERIVED_CACHE_KEYS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((url_path.to_string(), key));
+    }
+}
+
 fn derive_cache_key(url_path: &str) -> io::Result<[u8; 24]> {
+    // Keys depend only on the path and fixed format parameters, so they remain
+    // valid across cache-file writes, deletion and version-manifest refreshes.
+    static KEYS: OnceLock<Mutex<DerivedCacheKeys>> = OnceLock::new();
+    let keys = KEYS.get_or_init(|| Mutex::new(DerivedCacheKeys::default()));
+    if let Some(key) = keys
+        .lock()
+        .expect("Seer2 cache key lock poisoned")
+        .get(url_path)
+    {
+        return Ok(key);
+    }
+
+    // Derive outside the lock so requests for different paths can run in parallel.
     let parameters = ScryptParams::new(14, 8, 1, 24)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
     let mut key = [0; 24];
     scrypt(url_path.as_bytes(), b"salt", &parameters, &mut key)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+    keys.lock()
+        .expect("Seer2 cache key lock poisoned")
+        .insert(url_path, key);
     Ok(key)
 }
 
 fn read_with_decipher(url_path: &str, file_path: &Path) -> io::Result<Vec<u8>> {
     let key = derive_cache_key(url_path)?;
     let mut data = fs::read(file_path)?;
-    let decrypted = Aes192CbcDecryptor::new(&key.into(), &[0; 16].into())
+    let decrypted_length = Aes192CbcDecryptor::new(&key.into(), &[0; 16].into())
         .decrypt_padded_mut::<Pkcs7>(&mut data)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, format!("{error:?}")))?;
-    Ok(decrypted.to_vec())
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, format!("{error:?}")))?
+        .len();
+    data.truncate(decrypted_length);
+    Ok(data)
 }
 
 fn touch_cache_file(file_path: &Path) {
@@ -1152,6 +1197,61 @@ fn is_cache_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Node's scryptSync and AES-192-CBC, using the existing Electron cache format.
+    const ENCRYPTED_CACHE_FIXTURE: [u8; 32] = [
+        112, 238, 29, 203, 177, 106, 102, 107, 35, 157, 15, 198, 245, 186, 47, 106, 116, 233, 18,
+        12, 90, 101, 10, 78, 214, 136, 57, 229, 237, 56, 99, 114,
+    ];
+
+    #[test]
+    fn derived_cache_keys_retain_recently_used_entries() {
+        let mut keys = DerivedCacheKeys::default();
+        keys.insert("/first.swf", [1; 24]);
+        keys.insert("/second.swf", [2; 24]);
+        for index in 2..MAX_DERIVED_CACHE_KEYS {
+            keys.insert(&format!("/{index}.swf"), [3; 24]);
+        }
+        assert_eq!(keys.get("/first.swf"), Some([1; 24]));
+        keys.insert("/new.swf", [4; 24]);
+        assert_eq!(keys.entries.len(), MAX_DERIVED_CACHE_KEYS);
+        assert_eq!(keys.get("/second.swf"), None);
+        assert_eq!(keys.get("/first.swf"), Some([1; 24]));
+        assert_eq!(keys.get("/new.swf"), Some([4; 24]));
+        keys.insert("/first.swf", [1; 24]);
+        assert_eq!(keys.entries.len(), MAX_DERIVED_CACHE_KEYS);
+    }
+
+    #[test]
+    fn encrypted_cache_is_compatible_with_node() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cache");
+        fs::write(&path, ENCRYPTED_CACHE_FIXTURE).expect("fixture write");
+        assert_eq!(
+            read_with_decipher("/Client.swf", &path).expect("existing cache read"),
+            b"CWS virtual cache test"
+        );
+        write_with_cipher("/Client.swf", &path, b"CWS virtual cache test", None)
+            .expect("compatible cache write");
+        assert_eq!(
+            fs::read(&path).expect("cache read"),
+            ENCRYPTED_CACHE_FIXTURE
+        );
+    }
+
+    #[test]
+    #[ignore = "manual cache read timing; run alone with --ignored --exact --nocapture"]
+    fn encrypted_cache_read_timing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cache");
+        fs::write(&path, ENCRYPTED_CACHE_FIXTURE).expect("fixture write");
+        for run in 1..=3 {
+            let started = Instant::now();
+            let body = read_with_decipher("/Client.swf", &path).expect("cache read");
+            println!("cache read {run}: {:?}", started.elapsed());
+            assert_eq!(body, b"CWS virtual cache test");
+        }
+    }
 
     #[test]
     fn upstream_request_preserves_post_body_and_headers() {
