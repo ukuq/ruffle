@@ -164,6 +164,7 @@ pub fn swf_is_closing(c: char) -> bool {
 /// Another difference is that if a multibyte sequence is expecting 4 bytes, rather than failing/replacing with a
 /// replacement character since the maximum is 3, Flash will instead just only read the next 3 bytes and completely
 /// ignore the fact that the starting byte was expecting 4.
+/// Decoded values above the Unicode maximum (0x10FFFF) are also accepted.
 pub struct DecodeAvmUtf8<'a> {
     src: &'a [u8],
     index: usize,
@@ -207,7 +208,6 @@ impl Iterator for DecodeAvmUtf8<'_> {
                     Some(first as u32)
                 } else {
                     self.index += mb_count as usize;
-                    debug_assert!(ch <= 0x10FFFF);
                     Some(ch)
                 }
             }
@@ -226,7 +226,8 @@ pub fn encode_raw_utf16(mut ch: u32, dst: &mut Vec<u16>) {
     ch -= 0x10000;
     let mut w1: u16 = 0xD800;
     let mut w2: u16 = 0xDC00;
-    w1 |= (ch >> 10) as u16;
+    // Flash masks both surrogate payloads to ten bits, even above 0x10FFFF.
+    w1 |= ((ch >> 10) & 0x3FF) as u16;
     w2 |= (ch & !(u32::MAX << 10)) as u16;
     dst.extend_from_slice(&[w1, w2]);
 }
