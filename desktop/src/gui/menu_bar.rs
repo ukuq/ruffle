@@ -418,7 +418,14 @@ impl MenuBar {
                 .clicked()
             {
                 ui.close();
-                self.open_game_home();
+                self.open_game_home(false);
+            }
+            if Button::new(text(locale, "file-menu-game-home-local"))
+                .ui(ui)
+                .clicked()
+            {
+                ui.close();
+                self.open_game_home(true);
             }
             ui.separator();
 
@@ -716,10 +723,13 @@ impl MenuBar {
         ));
     }
 
-    fn open_game_home(&self) {
+    fn open_game_home(&self, local_server_test: bool) {
         let mut options = self.default_launch_options.clone();
         options.seer2_virtual_http = true;
-        let url = Url::parse(SEER2_GAME_HOME_URL).expect("Seer2 game home URL should be valid");
+        let mut url = Url::parse(SEER2_GAME_HOME_URL).expect("Seer2 game home URL should be valid");
+        if local_server_test {
+            url.query_pairs_mut().append_pair("local", "ture");
+        }
         let _ = self.event_loop.send_event(RuffleEvent::Open(
             ContentDescriptor::new_remote(url),
             Box::new(options),

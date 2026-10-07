@@ -304,6 +304,7 @@ struct Seer2Response {
 /// server. No TCP listener is created.
 #[derive(Clone)]
 pub struct Seer2VirtualHttp {
+    local_login_server: bool,
     proxy_root: Arc<Mutex<Option<PathBuf>>>,
     cache_directory: PathBuf,
     legacy_upstream: Url,
@@ -345,6 +346,11 @@ impl Seer2VirtualHttp {
         seer2_network_monitor().clear();
 
         Ok(Self {
+            // Keep this flag for the movie session: configuration requests do
+            // not necessarily carry the query parameters from the initial SWF.
+            local_login_server: initial_url
+                .query_pairs()
+                .any(|(key, value)| key == "local" && value == "ture"),
             proxy_root: Arc::new(Mutex::new(proxy_root)),
             cache_directory,
             legacy_upstream: Url::parse(LEGACY_UPSTREAM).map_err(|error| error.to_string())?,
@@ -381,6 +387,25 @@ impl Seer2VirtualHttp {
         let original_url = url.to_string();
         let url_path = url.path().to_string();
         tracing::debug!("Seer2 virtual HTTP {method} {original_url}");
+
+        if self.local_login_server
+            && method == NavigationMethod::Get
+            && matches!(
+                url_path.as_str(),
+                "/seer2/config/ip/cncsr2login.61.com"
+                    | "/seer2/config/ip/sr2login.61.com"
+                    | "/seer2/config/ip/ctsr2login.61.com"
+            )
+        {
+            tracing::info!("Seer2 local login server override: {url_path} -> 127.0.0.1:5001");
+            return Ok(response(
+                original_url,
+                200,
+                b"127.0.0.1:5001".to_vec(),
+                NetworkRequestSource::Internal,
+                None,
+            ));
+        }
 
         if url_path == MAGIC_PATH {
             let body = format!(r#"{{"version":"{}"}}"#, env!("CARGO_PKG_VERSION")).into_bytes();
@@ -1197,6 +1222,60 @@ fn is_cache_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_login_server_flag_comes_from_initial_movie_url() {
+        for (query, expected) in [
+            ("", false),
+            ("?local=ture", true),
+            ("?other=1&local=ture", true),
+            ("?local=false", false),
+            ("?otherlocal=ture", false),
+        ] {
+            let url = Url::parse(&format!("http://seer2.client/seer2/Client.swf{query}")).unwrap();
+            let server = Seer2VirtualHttp::new(&url, PathBuf::from("cache"), None).unwrap();
+            assert_eq!(server.local_login_server, expected, "{query}");
+            assert_eq!(server.clone().local_login_server, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_login_server_overrides_only_login_configs_before_proxy_or_cache() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let url = Url::parse("http://seer2.client/seer2/Client.swf?local=ture").unwrap();
+        let server = Seer2VirtualHttp::new(
+            &url,
+            directory.path().join("cache"),
+            Some(directory.path().join("proxy")),
+        )
+        .unwrap();
+        for host in ["cncsr2login.61.com", "sr2login.61.com", "ctsr2login.61.com"] {
+            let url =
+                Url::parse(&format!("http://seer2.client/seer2/config/ip/{host}?v=1")).unwrap();
+            let proxy_file = server.proxy_file_path(url.path()).unwrap();
+            fs::create_dir_all(proxy_file.parent().unwrap()).unwrap();
+            fs::write(&proxy_file, b"118.89.150.23:1863").unwrap();
+            let result = server
+                .handle(url.clone(), NavigationMethod::Get, None, Vec::new(), None)
+                .await
+                .expect("local response without a network client");
+            assert_eq!(result.response.status, 200);
+            assert_eq!(result.response.url, url.as_str());
+            assert_eq!(result.response.body, b"127.0.0.1:5001");
+            assert_eq!(result.source, NetworkRequestSource::Internal);
+            assert!(result.upstream_url.is_none());
+            assert_eq!(fs::read(proxy_file).unwrap(), b"118.89.150.23:1863");
+        }
+        assert!(!server.cache_directory.exists());
+
+        let other = Url::parse("http://seer2.client/seer2/config/ip/other.61.com").unwrap();
+        assert!(
+            server
+                .handle(other, NavigationMethod::Get, None, Vec::new(), None)
+                .await
+                .is_err()
+        );
+    }
 
     // Node's scryptSync and AES-192-CBC, using the existing Electron cache format.
     const ENCRYPTED_CACHE_FIXTURE: [u8; 32] = [
