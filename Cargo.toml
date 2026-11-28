@@ -186,6 +186,13 @@ opt-level = 3
 [profile.dev.package.nihav_duck]
 opt-level = 3
 
+# Keep Seer2's Electron-compatible cache key derivation fast in debug builds.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
 # TODO: Set rustflags here instead of in tools/build_wasm.ts, when that
 # feature becomes stable. See: https://github.com/rust-lang/cargo/issues/10271
 # Until then, these custom profiles let cargo keep the build cache alive
