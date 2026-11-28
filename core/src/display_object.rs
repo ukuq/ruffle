@@ -1339,6 +1339,13 @@ pub fn render_base<'gc>(
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
                 if cache.is_dirty(&base_transform.matrix, width, height) {
+                    let is_filtered_rebuild = !filters.is_empty();
+                    *context.bitmap_cache_rebuilds_used =
+                        context.bitmap_cache_rebuilds_used.saturating_add(1);
+                    if is_filtered_rebuild {
+                        *context.bitmap_cache_filtered_rebuilds =
+                            context.bitmap_cache_filtered_rebuilds.saturating_add(1);
+                    }
                     cache.update(
                         context.renderer,
                         base_transform.matrix,
@@ -1410,6 +1417,8 @@ pub fn render_base<'gc>(
                 renderer: context.renderer,
                 commands: CommandList::new(),
                 cache_draws: context.cache_draws,
+                bitmap_cache_rebuilds_used: &mut *context.bitmap_cache_rebuilds_used,
+                bitmap_cache_filtered_rebuilds: &mut *context.bitmap_cache_filtered_rebuilds,
                 gc_context: context.gc_context,
                 library: context.library,
                 ui: context.ui,
