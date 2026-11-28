@@ -107,7 +107,7 @@ impl Default for RuffleInstanceBuilder {
             gamepad_button_mapping: HashMap::new(),
             url_rewrite_rules: vec![],
             scrolling_behavior: ScrollingBehavior::Smart,
-            device_font_renderer: DeviceFontRenderer::Embedded,
+            device_font_renderer: DeviceFontRenderer::Canvas,
         }
     }
 }
@@ -380,6 +380,39 @@ impl RuffleInstanceBuilder {
 }
 
 impl RuffleInstanceBuilder {
+    pub fn setup_canvas_fonts(&self, player: &mut Player) {
+        for default in [
+            DefaultFont::Sans,
+            DefaultFont::Serif,
+            DefaultFont::Typewriter,
+            DefaultFont::JapaneseGothicMono,
+            DefaultFont::JapaneseGothic,
+            DefaultFont::JapaneseMincho,
+        ] {
+            player.set_default_font(
+                default,
+                vec![Self::canvas_generic_font(default).to_string()],
+            );
+        }
+
+        for (default, names) in &self.default_fonts {
+            let mut names = names.clone();
+            let generic = Self::canvas_generic_font(*default);
+            if !names.iter().any(|name| name == generic) {
+                names.push(generic.to_string());
+            }
+            player.set_default_font(*default, names);
+        }
+    }
+
+    fn canvas_generic_font(font: DefaultFont) -> &'static str {
+        match font {
+            DefaultFont::Serif | DefaultFont::JapaneseMincho => "serif",
+            DefaultFont::Typewriter | DefaultFont::JapaneseGothicMono => "monospace",
+            DefaultFont::Sans | DefaultFont::JapaneseGothic => "sans-serif",
+        }
+    }
+
     pub fn setup_fonts(&self, player: &mut Player) {
         for (font_name, bytes) in &self.custom_fonts {
             let bytes_slice = &bytes[..];
@@ -736,8 +769,12 @@ impl RuffleInstanceBuilder {
             core.set_allow_fullscreen(self.allow_fullscreen);
             core.set_window_mode(self.wmode.as_deref().unwrap_or("window"));
 
-            if matches!(self.device_font_renderer, DeviceFontRenderer::Embedded) {
-                self.setup_fonts(&mut core);
+            match self.device_font_renderer {
+                DeviceFontRenderer::Embedded => self.setup_fonts(&mut core),
+                DeviceFontRenderer::Canvas => {
+                    self.setup_fonts(&mut core);
+                    self.setup_canvas_fonts(&mut core);
+                }
             }
         }
 
