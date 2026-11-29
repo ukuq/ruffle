@@ -16,7 +16,9 @@ use ruffle_core::events::{GamepadButton, KeyCode};
 use ruffle_core::font::DefaultFont;
 use ruffle_core::{LoadBehavior, Player, PlayerBuilder, PlayerEvent};
 use ruffle_frontend_utils::backends::audio::CpalAudioBackend;
-use ruffle_frontend_utils::backends::navigator::{ExternalNavigatorBackend, FutureSpawner};
+use ruffle_frontend_utils::backends::navigator::{
+    ExternalNavigatorBackend, FutureSpawner, Seer2VirtualHttp,
+};
 use ruffle_frontend_utils::bundle::source::BundleSourceError;
 use ruffle_frontend_utils::bundle::{Bundle, BundleError};
 use ruffle_frontend_utils::content::{ContentDescriptor, PlayingContent};
@@ -50,6 +52,9 @@ pub struct LaunchOptions {
     pub fullscreen: bool,
     pub save_directory: PathBuf,
     pub cache_directory: PathBuf,
+    pub seer2_virtual_http: bool,
+    pub seer2_proxy_root: Option<PathBuf>,
+    pub seer2_cache_directory: Option<PathBuf>,
     pub filesystem_access_mode: FilesystemAccessMode,
     pub gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
     pub avm2_early_binding_enabled: bool,
@@ -100,6 +105,9 @@ impl From<&GlobalPreferences> for LaunchOptions {
             fullscreen: value.cli.fullscreen,
             save_directory: value.cli.save_directory.clone(),
             cache_directory: value.cli.cache_directory.clone(),
+            seer2_virtual_http: value.cli.seer2_virtual_http,
+            seer2_proxy_root: value.seer2_proxy_root(),
+            seer2_cache_directory: value.cli.seer2_cache_directory.clone(),
             filesystem_access_mode: value.cli.filesystem_access_mode,
             socket_allowed: HashSet::from_iter(value.cli.socket_allow.iter().cloned()),
             tcp_connections: value.cli.tcp_connections,
@@ -122,6 +130,7 @@ fn window_title(content_name: &str, custom_title: Option<&str>) -> String {
 struct ActivePlayer {
     id: PlayerId,
     player: Arc<Mutex<Player>>,
+    seer2_virtual_http: Option<Seer2VirtualHttp>,
 
     #[cfg(target_os = "linux")]
     _gamemode_session: crate::dbus::GameModeSession,
@@ -207,6 +216,9 @@ impl ActivePlayer {
                     fullscreen: opt.fullscreen,
                     save_directory: opt.save_directory.clone(),
                     cache_directory: opt.cache_directory.clone(),
+                    seer2_virtual_http: opt.seer2_virtual_http,
+                    seer2_proxy_root: opt.seer2_proxy_root.clone(),
+                    seer2_cache_directory: opt.seer2_cache_directory.clone(),
                     filesystem_access_mode: opt.filesystem_access_mode,
                     gamepad_button_mapping: opt.gamepad_button_mapping.clone(),
                     avm2_early_binding_enabled: opt.avm2_early_binding_enabled,
@@ -222,7 +234,7 @@ impl ActivePlayer {
         let movie_url = content.initial_swf_url().clone();
         let readable_name = content.name();
         let initial_allow_list = PathAllowList::new(content_descriptor);
-        let navigator = ExternalNavigatorBackend::new(
+        let mut navigator = ExternalNavigatorBackend::new(
             opt.player
                 .base
                 .to_owned()
@@ -240,8 +252,38 @@ impl ActivePlayer {
                 event_loop.clone(),
                 initial_allow_list,
                 opt.filesystem_access_mode,
+                opt.seer2_virtual_http
+                    && movie_url.scheme() == "http"
+                    && movie_url
+                        .host_str()
+                        .is_some_and(|host| host.eq_ignore_ascii_case("seer2.client")),
             ),
         );
+
+        let mut seer2_virtual_http = None;
+        if opt.seer2_virtual_http {
+            let cache_directory = opt
+                .seer2_cache_directory
+                .clone()
+                .unwrap_or_else(|| opt.cache_directory.join("seer2"));
+            match Seer2VirtualHttp::new(
+                &movie_url,
+                cache_directory.clone(),
+                opt.seer2_proxy_root.clone(),
+            ) {
+                Ok(interceptor) => {
+                    tracing::info!(
+                        "Seer2 virtual HTTP enabled for {movie_url}; cache: {}",
+                        cache_directory.display()
+                    );
+                    navigator.set_request_interceptor(Rc::new(interceptor.clone()));
+                    seer2_virtual_http = Some(interceptor);
+                }
+                Err(error) => {
+                    tracing::error!("Could not enable Seer2 virtual HTTP: {error}");
+                }
+            }
+        }
 
         if cfg!(feature = "external_video") && preferences.openh264_enabled() {
             #[cfg(feature = "external_video")]
@@ -323,7 +365,7 @@ impl ActivePlayer {
                 DesktopUiBackend::new(
                     window.clone(),
                     event_loop.clone(),
-                    font_database,
+                    font_database.clone(),
                     preferences,
                     file_picker,
                 )
@@ -373,63 +415,116 @@ impl ActivePlayer {
 
             player_lock.set_default_font(
                 DefaultFont::Serif,
-                vec![
-                    "Times New Roman".into(),
-                    "Tinos".into(),
-                    "Liberation Serif".into(),
-                    "DejaVu Serif".into(),
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Times New Roman".into(),
+                        "Tinos".into(),
+                        "Liberation Serif".into(),
+                        "DejaVu Serif".into(),
+                        "SimSun".into(),
+                        "NSimSun".into(),
+                        "Noto Serif CJK SC".into(),
+                        "Source Han Serif SC".into(),
+                        "Microsoft YaHei".into(),
+                        "Microsoft JhengHei".into(),
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::Sans,
-                vec![
-                    "Arial".into(),
-                    "Arimo".into(),
-                    "Liberation Sans".into(),
-                    "DejaVu Sans".into(),
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Arial".into(),
+                        "Arimo".into(),
+                        "Liberation Sans".into(),
+                        "DejaVu Sans".into(),
+                        "Microsoft YaHei".into(),
+                        "Microsoft YaHei UI".into(),
+                        "SimHei".into(),
+                        "SimSun".into(),
+                        "Noto Sans CJK SC".into(),
+                        "Source Han Sans SC".into(),
+                        "Noto Sans CJK".into(),
+                        "Source Han Sans".into(),
+                        "Microsoft JhengHei".into(),
+                        "Segoe UI Emoji".into(),
+                        "Segoe UI Symbol".into(),
+                        "Noto Color Emoji".into(),
+                        "Apple Color Emoji".into(),
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::Typewriter,
-                vec![
-                    "Courier New".into(),
-                    "Cousine".into(),
-                    "Liberation Mono".into(),
-                    "DejaVu Sans Mono".into(),
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Courier New".into(),
+                        "Cousine".into(),
+                        "Liberation Mono".into(),
+                        "DejaVu Sans Mono".into(),
+                        "NSimSun".into(),
+                        "SimSun".into(),
+                        "DengXian".into(),
+                        "Noto Sans Mono CJK SC".into(),
+                        "Noto Sans CJK SC".into(),
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::JapaneseGothic,
-                vec![
-                    "ヒラギノ角ゴ Pro W3".into(), // Mac with Japanese environment
-                    "MS UI Gothic".into(),        // Windows
-                    "Noto Sans CJK JP".into(),    // Linux
-                    "Arial Unicode MS".into(),    // Mac fallback
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "ヒラギノ角ゴ Pro W3".into(), // Mac with Japanese environment
+                        "MS UI Gothic".into(),        // Windows
+                        "Noto Sans CJK JP".into(),    // Linux
+                        "Microsoft YaHei".into(),     // Windows Chinese fallback
+                        "SimHei".into(),              // Windows Chinese fallback
+                        "Noto Sans CJK SC".into(),    // Linux Chinese fallback
+                        "Arial Unicode MS".into(),    // Mac fallback
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::JapaneseGothicMono,
-                vec![
-                    "Osaka－等幅".into(),      // Mac with Japanese environment
-                    "MS Gothic".into(),        // Windows
-                    "Noto Sans CJK JP".into(), // Linux
-                    "Arial Unicode MS".into(), // Mac fallback
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Osaka－等幅".into(),      // Mac with Japanese environment
+                        "MS Gothic".into(),        // Windows
+                        "Noto Sans CJK JP".into(), // Linux
+                        "NSimSun".into(),          // Windows Chinese fallback
+                        "SimSun".into(),           // Windows Chinese fallback
+                        "Noto Sans CJK SC".into(), // Linux Chinese fallback
+                        "Arial Unicode MS".into(), // Mac fallback
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::JapaneseMincho,
-                vec![
-                    "ヒラギノ明朝 Pro W3".into(), // Mac with Japanese environment
-                    "MS PMincho".into(),          // Windows
-                    "Noto Sans CJK JP".into(),    // Linux
-                    "Arial Unicode MS".into(),    // Mac fallback
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "ヒラギノ明朝 Pro W3".into(), // Mac with Japanese environment
+                        "MS PMincho".into(),          // Windows
+                        "Noto Sans CJK JP".into(),    // Linux
+                        "SimSun".into(),              // Windows Chinese fallback
+                        "NSimSun".into(),             // Windows Chinese fallback
+                        "Noto Serif CJK SC".into(),   // Linux Chinese fallback
+                        "Noto Sans CJK SC".into(),    // Linux Chinese fallback
+                        "Arial Unicode MS".into(),    // Mac fallback
+                    ],
+                ),
             );
         }
 
         Self {
             id: player_id,
             player,
+            seer2_virtual_http,
             #[cfg(target_os = "linux")]
             _gamemode_session: crate::dbus::GameModeSession::new(gamemode_enable),
         }
@@ -491,6 +586,18 @@ impl PlayerController {
         self.player = None;
     }
 
+    pub fn set_seer2_proxy_root(&self, proxy_root: Option<PathBuf>) -> bool {
+        let Some(interceptor) = self
+            .player
+            .as_ref()
+            .and_then(|player| player.seer2_virtual_http.as_ref())
+        else {
+            return false;
+        };
+        interceptor.set_proxy_root(proxy_root);
+        true
+    }
+
     pub fn get(&self) -> Option<MutexGuard<'_, Player>> {
         match &self.player {
             None => None,
@@ -502,6 +609,10 @@ impl PlayerController {
                     .expect("Player lock must be available"),
             ),
         }
+    }
+
+    pub fn diagnostic_info(&self) -> Option<String> {
+        self.get().map(|player| player.diagnostic_info())
     }
 
     pub fn handle_event(&self, event: PlayerEvent) -> bool {
@@ -523,6 +634,29 @@ impl PlayerController {
         {
             task.0.run();
         }
+    }
+}
+
+fn available_default_fonts(database: &fontdb::Database, candidates: Vec<String>) -> Vec<String> {
+    let available: Vec<_> = candidates
+        .iter()
+        .filter(|name| {
+            database
+                .query(&fontdb::Query {
+                    families: &[fontdb::Family::Name(name.as_str())],
+                    ..fontdb::Query::default()
+                })
+                .is_some()
+        })
+        .cloned()
+        .collect();
+
+    if available.is_empty() {
+        // Preserve the platform's first conventional fallback if fontdb could
+        // not identify any candidate. The UI backend may still know an alias.
+        candidates.into_iter().take(1).collect()
+    } else {
+        available
     }
 }
 

@@ -1,4 +1,11 @@
 mod fetch;
+mod seer2_virtual_http;
+
+pub use seer2_virtual_http::{
+    NetworkRequestRecord, NetworkRequestSource, Seer2CacheMetrics, Seer2FileCacheClearResult,
+    Seer2VirtualHttp, clear_seer2_file_cache, reset_seer2_version_manifest, seer2_cache_metrics,
+    seer2_network_monitor,
+};
 
 use crate::backends::navigator::fetch::{Response, ResponseBody};
 use crate::content::PlayingContent;
@@ -43,6 +50,25 @@ pub trait FutureSpawner<Err> {
     fn spawn(&self, future: OwnedFuture<(), Err>);
 }
 
+/// A complete in-process response supplied by a request interceptor.
+pub struct InterceptedResponse {
+    pub url: String,
+    pub body: Vec<u8>,
+    pub text_encoding: Option<&'static ruffle_core::swf::Encoding>,
+    pub status: u16,
+    pub redirected: bool,
+}
+
+/// Optionally handles a resolved request before the normal file/network paths.
+pub trait RequestInterceptor {
+    fn intercept(
+        &self,
+        request: &Request,
+        resolved_url: &Url,
+        client: Option<reqwest::Client>,
+    ) -> Option<OwnedFuture<InterceptedResponse, ErrorResponse>>;
+}
+
 /// Implementation of `NavigatorBackend` for non-web environments that can call
 /// out to a web browser.
 pub struct ExternalNavigatorBackend<F: FutureSpawner<Error>, I: NavigatorInterface> {
@@ -51,6 +77,9 @@ pub struct ExternalNavigatorBackend<F: FutureSpawner<Error>, I: NavigatorInterfa
 
     /// The url to use for all relative fetches.
     base_url: Url,
+
+    /// Optional in-process handler for selected URLs.
+    request_interceptor: Option<Rc<dyn RequestInterceptor>>,
 
     // Client to use for network requests
     client: Option<Rc<reqwest::Client>>,
@@ -70,11 +99,42 @@ impl<F: FutureSpawner<Error>, I: NavigatorInterface> ExternalNavigatorBackend<F,
     /// Construct a navigator backend with fetch and async capability.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
+        base_url: Url,
+        referer: Option<Url>,
+        cookie: Option<String>,
+        future_spawner: F,
+        proxy: Option<Url>,
+        upgrade_to_https: bool,
+        socket_allowed: HashSet<String>,
+        socket_mode: SocketMode,
+        content: Rc<PlayingContent>,
+        interface: I,
+    ) -> Self {
+        Self::new_with_environment_proxies(
+            base_url,
+            referer,
+            cookie,
+            future_spawner,
+            proxy,
+            true,
+            upgrade_to_https,
+            socket_allowed,
+            socket_mode,
+            content,
+            interface,
+        )
+    }
+
+    /// Construct a navigator backend while controlling whether reqwest reads
+    /// proxy settings from the process environment.
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_environment_proxies(
         mut base_url: Url,
         referer: Option<Url>,
         cookie: Option<String>,
         future_spawner: F,
         proxy: Option<Url>,
+        use_environment_proxies: bool,
         upgrade_to_https: bool,
         socket_allowed: HashSet<String>,
         socket_mode: SocketMode,
@@ -88,6 +148,10 @@ impl<F: FutureSpawner<Error>, I: NavigatorInterface> ExternalNavigatorBackend<F,
                 env!("CARGO_PKG_VERSION"),
                 " (https://ruffle.rs)"
             ));
+
+        if !use_environment_proxies {
+            builder = builder.no_proxy();
+        }
 
         if let Some(referer) = referer {
             let mut headers = header::HeaderMap::new();
@@ -114,23 +178,45 @@ impl<F: FutureSpawner<Error>, I: NavigatorInterface> ExternalNavigatorBackend<F,
         }
 
         let client = builder.build().ok().map(Rc::new);
-
-        // Force replace the last segment with empty. //
-
-        if let Ok(mut base_url) = base_url.path_segments_mut() {
-            base_url.pop().pop_if_empty().push("");
-        }
+        base_url = Self::directory_base_url(base_url);
 
         Self {
             future_spawner,
             client,
             base_url,
+            request_interceptor: None,
             upgrade_to_https,
             socket_allowed,
             socket_mode,
             content,
             interface,
         }
+    }
+
+    /// Update the URL used to resolve relative requests.
+    ///
+    /// The URL is normalized to its containing directory, matching the behavior
+    /// used when the navigator is initially constructed.
+    pub fn set_base_url(&mut self, base_url: Url) {
+        self.base_url = Self::directory_base_url(base_url);
+    }
+
+    /// Update the currently playing content and its relative request base URL.
+    pub fn set_content(&mut self, base_url: Url, content: Rc<PlayingContent>) {
+        self.set_base_url(base_url);
+        self.content = content;
+    }
+
+    /// Install an in-process request interceptor.
+    pub fn set_request_interceptor(&mut self, interceptor: Rc<dyn RequestInterceptor>) {
+        self.request_interceptor = Some(interceptor);
+    }
+
+    fn directory_base_url(mut url: Url) -> Url {
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop().pop_if_empty().push("");
+        }
+        url
     }
 }
 
@@ -195,6 +281,41 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
         };
 
         let client = self.client.clone();
+
+        if let Some(interceptor) = &self.request_interceptor
+            && let Some(future) =
+                interceptor.intercept(&request, &processed_url, client.as_deref().cloned())
+        {
+            return Box::pin(async move {
+                let response = future.await?;
+                let InterceptedResponse {
+                    url,
+                    body,
+                    text_encoding,
+                    status,
+                    redirected,
+                } = response;
+
+                if !(200..300).contains(&status) {
+                    let status_text = reqwest::StatusCode::from_u16(status).map_or_else(
+                        |_| format!("Got HTTP status {status}"),
+                        |status| format!("Got {status}"),
+                    );
+                    let error =
+                        Error::HttpNotOk(status_text, status, redirected, body.len() as u64);
+                    return Err(ErrorResponse { url, error });
+                }
+
+                let response: Box<dyn SuccessResponse> = Box::new(Response {
+                    url,
+                    response_body: ResponseBody::File(Ok(body)),
+                    text_encoding,
+                    status,
+                    redirected,
+                });
+                Ok(response)
+            });
+        }
 
         match processed_url.scheme() {
             "file" => {
