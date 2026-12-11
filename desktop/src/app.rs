@@ -1,6 +1,8 @@
 use crate::custom_event::{OpenType, RuffleEvent};
 use crate::diagnostics::{ProcessDiagnosticsSampler, ProcessMetrics};
+use crate::frame_deadline::FrameDeadline;
 use crate::gui::{GuiController, MENU_HEIGHT};
+use crate::performance::PerformanceTracker;
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
 use crate::util::{
@@ -48,6 +50,8 @@ struct MainWindow {
     loaded: LoadingState,
     time: Instant,
     next_frame_time: Option<Instant>,
+    frame_deadline: FrameDeadline,
+    performance: PerformanceTracker,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
     process_diagnostics: ProcessDiagnosticsSampler,
     diagnostics_enabled: bool,
@@ -65,7 +69,9 @@ impl MainWindow {
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
+                let gui_start = Instant::now();
                 self.gui.render(self.player.get());
+                self.performance.record_gui(gui_start.elapsed());
             }
 
             // Important that we return here, or we'll get a feedback loop with egui
@@ -91,6 +97,7 @@ impl MainWindow {
                 self.minimized = size.width == 0 && size.height == 0;
 
                 self.sync_player_viewport(size);
+                self.frame_deadline.force_immediate_redraw();
                 self.gui.window().request_redraw();
                 if matches!(self.loaded, LoadingState::WaitingForResize) {
                     self.loaded = LoadingState::Loaded;
@@ -100,6 +107,7 @@ impl MainWindow {
                 self.occluded = occluded;
                 if !occluded {
                     // Nothing repaints us on its own if the movie is paused.
+                    self.frame_deadline.force_immediate_redraw();
                     self.gui.window().request_redraw();
                 }
             }
@@ -412,6 +420,7 @@ impl MainWindow {
         if updated {
             let viewport_size = self.gui.window().inner_size();
             self.sync_player_viewport(viewport_size);
+            self.frame_deadline.force_immediate_redraw();
             self.gui.window().request_redraw();
         }
     }
@@ -447,7 +456,9 @@ impl MainWindow {
                 self.time = new_time;
                 self.host_ticks = self.host_ticks.saturating_add(1);
                 self.next_frame_time = self.player.get().map(|mut player| {
+                    let tick_start = Instant::now();
                     player.tick(dt);
+                    self.performance.record_tick(tick_start.elapsed());
                     new_time + player.time_til_next_frame()
                 });
             }
@@ -481,17 +492,43 @@ impl MainWindow {
     fn render_movie_if_needed(&mut self) {
         let mut player = self.player.get();
         let player_needs_render = player.as_ref().is_some_and(|p| p.needs_render());
+        let gui_needs_render = self.gui.needs_render();
+        if !player_needs_render && !gui_needs_render {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut should_request_redraw = gui_needs_render;
+
         if player_needs_render
             && !self.minimized
             && !self.occluded
+            && self.frame_deadline.should_redraw(now)
             && let Some(player) = player.as_deref_mut()
         {
+            let target_fps = player.frame_rate();
+            let render_start = Instant::now();
             player.render();
+            self.performance.record_render(render_start.elapsed());
             self.rendered_frames = self.rendered_frames.saturating_add(1);
+            self.frame_deadline.mark_rendered(now, target_fps);
+            should_request_redraw = true;
         }
-        if player_needs_render || self.gui.needs_render() {
+
+        if should_request_redraw {
             self.gui.window().request_redraw();
         }
+    }
+
+    fn next_wake_time(&self) -> Option<Instant> {
+        let mut wake = self.next_frame_time;
+        let player_waiting_for_redraw = !self.minimized
+            && !self.occluded
+            && self.player.get().is_some_and(|p| p.needs_render());
+        if player_waiting_for_redraw && let Some(deadline) = self.frame_deadline.next_deadline() {
+            wake = Some(wake.map_or(deadline, |w| w.min(deadline)));
+        }
+        wake
     }
 
     fn log_diagnostics_if_due(&mut self) {
@@ -502,23 +539,27 @@ impl MainWindow {
         if self.last_diagnostics_log.elapsed() < Duration::from_secs(1) {
             return;
         }
-        self.last_diagnostics_log = Instant::now();
+        let now = Instant::now();
+        self.last_diagnostics_log = now;
 
         let metrics = self.process_diagnostics.sample();
+        let perf_snapshot = self.performance.snapshot_and_reset_window(now);
         let renderer_info = self.player.diagnostic_info().unwrap_or_default();
 
         match metrics {
             Some(metrics) => tracing::info!(
                 target: "ruffle_desktop::diagnostics",
-                "perf {} host_ticks={} rendered_frames={} {}",
+                "perf {} {} host_ticks={} rendered_frames={} {}",
                 format_process_metrics(metrics),
+                perf_snapshot,
                 self.host_ticks,
                 self.rendered_frames,
                 renderer_info,
             ),
             None => tracing::info!(
                 target: "ruffle_desktop::diagnostics",
-                "perf process_metrics=unavailable host_ticks={} rendered_frames={} {}",
+                "perf process_metrics=unavailable {} host_ticks={} rendered_frames={} {}",
+                perf_snapshot,
                 self.host_ticks,
                 self.rendered_frames,
                 renderer_info,
@@ -684,6 +725,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
 
             let diagnostics_enabled = preferences.cli.diagnostics;
+            let now = Instant::now();
 
             self.main_window = Some(MainWindow {
                 diagnostics_enabled,
@@ -702,11 +744,13 @@ impl ApplicationHandler<RuffleEvent> for App {
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
                 mouse_move_pending: false,
                 modifiers: Modifiers::default(),
-                time: Instant::now(),
+                time: now,
                 next_frame_time: None,
+                frame_deadline: FrameDeadline::new(),
+                performance: PerformanceTracker::new(now),
                 event_loop_proxy,
                 process_diagnostics: ProcessDiagnosticsSampler::new(),
-                last_diagnostics_log: Instant::now(),
+                last_diagnostics_log: now,
                 host_ticks: 0,
                 rendered_frames: 0,
                 movie_size: None,
@@ -845,7 +889,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             // only place where we're setting control flow, and events cancel wait.
             // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
             // timestamp in the past! Take that into consideration when changing this code.
-            if let Some(next_frame_time) = main_window.next_frame_time {
+            if let Some(next_frame_time) = main_window.next_wake_time() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_time));
             }
         }
