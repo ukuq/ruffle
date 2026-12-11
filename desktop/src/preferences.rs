@@ -14,7 +14,8 @@ use ruffle_core::backend::ui::US_ENGLISH;
 use ruffle_frontend_utils::bookmarks::{Bookmarks, BookmarksWriter, read_bookmarks};
 use ruffle_frontend_utils::parse::DocumentHolder;
 use ruffle_frontend_utils::recents::{Recents, RecentsWriter, read_recents};
-use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
+use ruffle_render::quality::StageQuality;
+use ruffle_render_wgpu::clap::{GpuMemoryHints, GraphicsBackend, PowerPreference};
 use std::sync::{Arc, Mutex};
 use sys_locale::get_locale;
 use tokio::sync::broadcast;
@@ -117,6 +118,51 @@ impl GlobalPreferences {
                 .lock()
                 .expect("Preferences is not reentrant")
                 .graphics_power_preference
+        })
+    }
+
+    pub fn gpu_memory_hints(&self) -> GpuMemoryHints {
+        self.cli.gpu_memory_hints.unwrap_or_else(|| {
+            self.preferences
+                .lock()
+                .expect("Preferences is not reentrant")
+                .gpu_memory_hints
+        })
+    }
+
+    pub fn soft_filter_scale(&self) -> Option<u8> {
+        self.cli.soft_filter_scale.or_else(|| {
+            self.preferences
+                .lock()
+                .expect("Preferences is not reentrant")
+                .soft_filter_scale
+        })
+    }
+
+    pub fn max_msaa(&self) -> Option<u32> {
+        self.cli.max_msaa.or_else(|| {
+            self.preferences
+                .lock()
+                .expect("Preferences is not reentrant")
+                .max_msaa
+        })
+    }
+
+    pub fn default_quality(&self) -> Option<StageQuality> {
+        self.cli.quality.or_else(|| {
+            self.preferences
+                .lock()
+                .expect("Preferences is not reentrant")
+                .default_quality
+        })
+    }
+
+    pub fn default_frame_rate(&self) -> Option<f64> {
+        self.cli.frame_rate.or_else(|| {
+            self.preferences
+                .lock()
+                .expect("Preferences is not reentrant")
+                .default_frame_rate
         })
     }
 
@@ -283,6 +329,11 @@ impl GlobalPreferences {
 pub struct SavedGlobalPreferences {
     pub graphics_backend: GraphicsBackend,
     pub graphics_power_preference: PowerPreference,
+    pub gpu_memory_hints: GpuMemoryHints,
+    pub soft_filter_scale: Option<u8>,
+    pub max_msaa: Option<u32>,
+    pub default_quality: Option<StageQuality>,
+    pub default_frame_rate: Option<f64>,
     pub gamemode_preference: GameModePreference,
     pub language: LanguageIdentifier,
     pub output_device: Option<String>,
@@ -308,6 +359,11 @@ impl Default for SavedGlobalPreferences {
         Self {
             graphics_backend: Default::default(),
             graphics_power_preference: Default::default(),
+            gpu_memory_hints: Default::default(),
+            soft_filter_scale: None,
+            max_msaa: None,
+            default_quality: None,
+            default_frame_rate: None,
             gamemode_preference: Default::default(),
             language: locale,
             output_device: None,

@@ -14,7 +14,7 @@ use ruffle_core::events::{ImeCursorArea, ImePurpose};
 use ruffle_core::{Player, PlayerEvent};
 use ruffle_frontend_utils::content::ContentDescriptor;
 use ruffle_render_wgpu::backend::{
-    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device,
+    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device_with_memory_hints,
 };
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::utils::{format_list, get_backend_names};
@@ -62,16 +62,19 @@ impl GuiController {
         initial_movie_url: Option<Url>,
         no_gui: bool,
     ) -> anyhow::Result<Self> {
+        ruffle_render_wgpu::set_configured_max_msaa(preferences.max_msaa());
         let (instance, backend) =
             select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
         let surface = instance.create_surface(window.clone())?;
-        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
-            backend,
-            &instance,
-            Some(&surface),
-            preferences.graphics_power_preference().into(),
-        ))
-        .map_err(|e| anyhow!(e.to_string()))?;
+        let (adapter, device, queue) =
+            futures::executor::block_on(request_adapter_and_device_with_memory_hints(
+                backend,
+                &instance,
+                Some(&surface),
+                preferences.graphics_power_preference().into(),
+                Some(preferences.gpu_memory_hints().into()),
+            ))
+            .map_err(|e| anyhow!(e.to_string()))?;
         let adapter_info = adapter.get_info();
         tracing::info!(
             "Using graphics API {} on {} (type: {:?})",
@@ -157,6 +160,9 @@ impl GuiController {
             },
         );
         let descriptors = Arc::new(descriptors);
+        descriptors
+            .filters
+            .set_soft_filter_scale_override(preferences.soft_filter_scale());
         let gui = RuffleGui::new(
             Arc::downgrade(&window),
             event_loop,
@@ -166,6 +172,7 @@ impl GuiController {
             }),
             LaunchOptions::from(&preferences),
             preferences.clone(),
+            descriptors.clone(),
         );
         let system_fonts = load_system_fonts(font_database, preferences.language());
         egui_winit.egui_ctx().set_fonts(system_fonts);
@@ -343,6 +350,28 @@ impl GuiController {
             self.movie_viewport_size = size;
             self.update_movie_layout();
         }
+    }
+
+    /// Computes the physical pixel size of the aspect-fitted movie area inside
+    /// the current host window (used for native 2K/4K vector rendering).
+    pub fn movie_draw_physical_size(
+        &self,
+        window_size: PhysicalSize<u32>,
+        movie_width: u32,
+        movie_height: u32,
+    ) -> PhysicalSize<u32> {
+        let layout = get_movie_view_layout(
+            self.show_menu(),
+            window_size.width,
+            window_size.height,
+            self.window.scale_factor(),
+            movie_width,
+            movie_height,
+        );
+        PhysicalSize::new(
+            layout.width.round().max(1.0) as u32,
+            layout.height.round().max(1.0) as u32,
+        )
     }
 
     pub fn window_to_movie_position(&self, position: PhysicalPosition<f64>) -> (f64, f64) {

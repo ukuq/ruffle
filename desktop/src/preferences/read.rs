@@ -35,6 +35,47 @@ pub fn read_preferences(input: &str) -> ParseDetails<SavedGlobalPreferences> {
         result.graphics_power_preference = value;
     };
 
+    if let Some(value) = document.parse_from_str(&mut cx, "gpu_memory_hints") {
+        result.gpu_memory_hints = value;
+    };
+
+    if let Some(value) = document.get_integer(&mut cx, "soft_filter_scale") {
+        if matches!(value, 50 | 75 | 100) {
+            result.soft_filter_scale = Some(value as u8);
+        } else {
+            cx.warnings.push(ParseWarning::UnsupportedValue {
+                value: value.to_string(),
+                path: "soft_filter_scale".to_string(),
+            });
+        }
+    }
+
+    if let Some(value) = document.get_integer(&mut cx, "max_msaa") {
+        if matches!(value, 1 | 2 | 4 | 8 | 16) {
+            result.max_msaa = Some(value as u32);
+        } else {
+            cx.warnings.push(ParseWarning::UnsupportedValue {
+                value: value.to_string(),
+                path: "max_msaa".to_string(),
+            });
+        }
+    }
+
+    if let Some(value) = document.parse_from_str(&mut cx, "default_quality") {
+        result.default_quality = Some(value);
+    }
+
+    if let Some(value) = document.get_float(&mut cx, "default_frame_rate") {
+        if value.is_finite() && (1.0..=240.0).contains(&value) {
+            result.default_frame_rate = Some(value);
+        } else {
+            cx.warnings.push(ParseWarning::UnsupportedValue {
+                value: value.to_string(),
+                path: "default_frame_rate".to_string(),
+            });
+        }
+    }
+
     if let Some(value) = document.parse_from_str(&mut cx, "language") {
         result.language = value;
     };
@@ -824,5 +865,33 @@ mod tests {
             }],
             result.warnings
         );
+    }
+
+    #[test]
+    fn performance_and_display_preferences() {
+        use ruffle_render::quality::StageQuality;
+        use ruffle_render_wgpu::clap::GpuMemoryHints;
+
+        let result = read_preferences(
+            "gpu_memory_hints = \"compact\"\nsoft_filter_scale = 75\nmax_msaa = 2\ndefault_quality = \"best\"\ndefault_frame_rate = 60.0\n",
+        );
+        assert_eq!(
+            &SavedGlobalPreferences {
+                gpu_memory_hints: GpuMemoryHints::Compact,
+                soft_filter_scale: Some(75),
+                max_msaa: Some(2),
+                default_quality: Some(StageQuality::Best),
+                default_frame_rate: Some(60.0),
+                ..Default::default()
+            },
+            result.values()
+        );
+        assert_eq!(Vec::<ParseWarning>::new(), result.warnings);
+
+        let bad = read_preferences("soft_filter_scale = 60\nmax_msaa = 3\ndefault_frame_rate = 0.0\n");
+        assert_eq!(bad.values().soft_filter_scale, None);
+        assert_eq!(bad.values().max_msaa, None);
+        assert_eq!(bad.values().default_frame_rate, None);
+        assert_eq!(bad.warnings.len(), 3);
     }
 }

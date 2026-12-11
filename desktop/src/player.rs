@@ -52,6 +52,7 @@ pub struct LaunchOptions {
     pub cache_directory: PathBuf,
     pub filesystem_access_mode: FilesystemAccessMode,
     pub gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
+    pub soft_filter_scale: Option<u8>,
     pub avm2_early_binding_enabled: bool,
     pub avm2_dse_enabled: bool,
 }
@@ -63,7 +64,7 @@ impl From<&GlobalPreferences> for LaunchOptions {
                 parameters: value.cli.parameters().collect(),
                 max_execution_duration: value.cli.max_execution_duration,
                 base: value.cli.base.clone(),
-                quality: value.cli.quality,
+                quality: value.default_quality(),
                 align: value.cli.align,
                 force_align: if value.cli.force_align {
                     Some(true)
@@ -88,7 +89,7 @@ impl From<&GlobalPreferences> for LaunchOptions {
                 cookie: value.cli.cookie.clone(),
                 player_version: value.cli.player_version,
                 player_runtime: value.cli.player_runtime,
-                frame_rate: value.cli.frame_rate,
+                frame_rate: value.default_frame_rate(),
                 dummy_external_interface: if value.cli.dummy_external_interface {
                     Some(true)
                 } else {
@@ -104,6 +105,7 @@ impl From<&GlobalPreferences> for LaunchOptions {
             socket_allowed: HashSet::from_iter(value.cli.socket_allow.iter().cloned()),
             tcp_connections: value.cli.tcp_connections,
             gamepad_button_mapping: HashMap::from_iter(value.cli.gamepad_button.iter().cloned()),
+            soft_filter_scale: value.soft_filter_scale(),
             avm2_early_binding_enabled: !value.cli.disable_avm2_early_binding,
             avm2_dse_enabled: !value.cli.disable_avm2_dse,
         }
@@ -209,6 +211,7 @@ impl ActivePlayer {
                     cache_directory: opt.cache_directory.clone(),
                     filesystem_access_mode: opt.filesystem_access_mode,
                     gamepad_button_mapping: opt.gamepad_button_mapping.clone(),
+                    soft_filter_scale: opt.soft_filter_scale,
                     avm2_early_binding_enabled: opt.avm2_early_binding_enabled,
                     avm2_dse_enabled: opt.avm2_dse_enabled,
                 })
@@ -283,6 +286,10 @@ impl ActivePlayer {
             GameModePreference::Off => false,
         };
 
+        ruffle_render_wgpu::set_configured_max_msaa(preferences.max_msaa());
+        descriptors
+            .filters
+            .set_soft_filter_scale_override(opt.soft_filter_scale);
         let renderer = WgpuRenderBackend::new(descriptors, movie_view)
             .map_err(|e| anyhow!(e.to_string()))
             .expect("Couldn't create wgpu rendering backend");

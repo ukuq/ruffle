@@ -364,27 +364,48 @@ impl MainWindow {
     }
 
     fn sync_player_viewport(&mut self, viewport_size: PhysicalSize<u32>) {
-        let viewport_scale_factor = self.gui.window().scale_factor();
-        // The host window scales the rendered movie texture, including for noScale movies.
-        // Resizing the player viewport here would cancel that visible zoom.
-        let (width, height) = if let Some(movie_size) = self.movie_size {
+        let window_scale_factor = self.gui.window().scale_factor();
+        // Render at the physical pixel resolution of the host window's movie
+        // area (e.g. native 2K/4K vector rasterization) while passing the
+        // matching effective `scale_factor` so `StageScaleMode::NoScale` movies
+        // keep their exact logical `stageWidth`/`stageHeight`.
+        let (width, height, effective_scale_factor) = if let Some(movie_size) = self.movie_size {
+            let draw_size = self.gui.movie_draw_physical_size(
+                viewport_size,
+                movie_size.width.round().max(1.0) as u32,
+                movie_size.height.round().max(1.0) as u32,
+            );
+            let max_dim = self
+                .gui
+                .descriptors()
+                .limits
+                .max_texture_dimension_2d
+                .min(4096) as f64;
+            let raw_scale = (f64::from(draw_size.width) / movie_size.width)
+                .min(f64::from(draw_size.height) / movie_size.height)
+                .max(1.0);
+            let max_scale = (max_dim / movie_size.width).min(max_dim / movie_size.height);
+            let effective_scale = raw_scale.min(max_scale).max(1.0);
             (
-                (movie_size.width * viewport_scale_factor).round().max(1.0) as u32,
-                (movie_size.height * viewport_scale_factor).round().max(1.0) as u32,
+                (movie_size.width * effective_scale).round().max(1.0) as u32,
+                (movie_size.height * effective_scale).round().max(1.0) as u32,
+                effective_scale,
             )
         } else {
             (
-                viewport_size.width,
+                viewport_size.width.max(1),
                 viewport_size
                     .height
-                    .saturating_sub(self.gui.height_offset() as u32),
+                    .saturating_sub(self.gui.height_offset() as u32)
+                    .max(1),
+                window_scale_factor,
             )
         };
 
         let dimensions = ViewportDimensions {
             width,
             height,
-            scale_factor: viewport_scale_factor,
+            scale_factor: effective_scale_factor,
         };
         self.gui
             .set_movie_viewport_size(PhysicalSize::new(width, height));
@@ -392,7 +413,7 @@ impl MainWindow {
         let should_update = self.last_player_viewport.is_none_or(|previous| {
             previous.width != dimensions.width
                 || previous.height != dimensions.height
-                || previous.scale_factor != dimensions.scale_factor
+                || (previous.scale_factor - dimensions.scale_factor).abs() > 1e-4
         });
 
         if !should_update {

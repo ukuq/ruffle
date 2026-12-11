@@ -4,9 +4,11 @@ use crate::gui::{ThemePreference, available_languages, optional_text, text};
 use crate::log::FilenamePattern;
 use crate::preferences::{GlobalPreferences, storage::StorageBackend};
 use cpal::traits::{DeviceTrait, HostTrait};
-use egui::{Align2, Button, Checkbox, ComboBox, DragValue, Grid, Ui, Widget, Window};
+use egui::{Align2, Button, Checkbox, ComboBox, DragValue, Grid, Slider, Ui, Widget, Window};
+use ruffle_render::quality::StageQuality;
 use ruffle_render_wgpu::backend::create_wgpu_instance;
-use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
+use ruffle_render_wgpu::clap::{GpuMemoryHints, GraphicsBackend, PowerPreference};
+use ruffle_render_wgpu::descriptors::Descriptors;
 use std::borrow::Cow;
 use std::sync::Arc;
 use unic_langid::LanguageIdentifier;
@@ -14,6 +16,7 @@ use unic_langid::LanguageIdentifier;
 pub struct PreferencesDialog {
     available_backends: wgpu::Backends,
     preferences: GlobalPreferences,
+    descriptors: Arc<Descriptors>,
 
     graphics_backend: GraphicsBackend,
     graphics_backend_readonly: bool,
@@ -22,6 +25,27 @@ pub struct PreferencesDialog {
     power_preference: PowerPreference,
     power_preference_readonly: bool,
     power_preference_changed: bool,
+
+    gpu_memory_hints: GpuMemoryHints,
+    gpu_memory_hints_readonly: bool,
+    gpu_memory_hints_changed: bool,
+
+    soft_filter_scale: Option<u8>,
+    soft_filter_scale_readonly: bool,
+    soft_filter_scale_changed: bool,
+
+    max_msaa: Option<u32>,
+    max_msaa_readonly: bool,
+    max_msaa_changed: bool,
+
+    default_quality: Option<StageQuality>,
+    default_quality_readonly: bool,
+    default_quality_changed: bool,
+
+    default_frame_rate_enabled: bool,
+    default_frame_rate: f64,
+    default_frame_rate_readonly: bool,
+    default_frame_rate_changed: bool,
 
     gamemode_preference: GameModePreference,
     gamemode_preference_readonly: bool,
@@ -63,7 +87,11 @@ pub struct PreferencesDialog {
 }
 
 impl PreferencesDialog {
-    pub fn new(preferences: GlobalPreferences, window: Option<Arc<winit::window::Window>>) -> Self {
+    pub fn new(
+        preferences: GlobalPreferences,
+        window: Option<Arc<winit::window::Window>>,
+        descriptors: Arc<Descriptors>,
+    ) -> Self {
         let available_backends = find_available_graphics_backends(window);
 
         let audio_host = cpal::default_host();
@@ -76,6 +104,8 @@ impl PreferencesDialog {
             }
         }
 
+        let default_frame_rate_opt = preferences.default_frame_rate();
+
         Self {
             available_backends,
             graphics_backend: preferences.graphics_backends(),
@@ -85,6 +115,27 @@ impl PreferencesDialog {
             power_preference: preferences.graphics_power_preference(),
             power_preference_readonly: preferences.cli.power.is_some(),
             power_preference_changed: false,
+
+            gpu_memory_hints: preferences.gpu_memory_hints(),
+            gpu_memory_hints_readonly: preferences.cli.gpu_memory_hints.is_some(),
+            gpu_memory_hints_changed: false,
+
+            soft_filter_scale: preferences.soft_filter_scale(),
+            soft_filter_scale_readonly: preferences.cli.soft_filter_scale.is_some(),
+            soft_filter_scale_changed: false,
+
+            max_msaa: preferences.max_msaa(),
+            max_msaa_readonly: preferences.cli.max_msaa.is_some(),
+            max_msaa_changed: false,
+
+            default_quality: preferences.default_quality(),
+            default_quality_readonly: preferences.cli.quality.is_some(),
+            default_quality_changed: false,
+
+            default_frame_rate_enabled: default_frame_rate_opt.is_some(),
+            default_frame_rate: default_frame_rate_opt.unwrap_or(60.0),
+            default_frame_rate_readonly: preferences.cli.frame_rate.is_some(),
+            default_frame_rate_changed: false,
 
             gamemode_preference: preferences.gamemode_preference(),
             gamemode_preference_readonly: preferences.cli.gamemode.is_some(),
@@ -125,6 +176,7 @@ impl PreferencesDialog {
             device_font_renderer_changed: false,
 
             preferences,
+            descriptors,
         }
     }
 
@@ -197,6 +249,7 @@ impl PreferencesDialog {
     fn restart_required(&self) -> bool {
         self.graphics_backend != self.preferences.graphics_backends()
             || self.power_preference != self.preferences.graphics_power_preference()
+            || self.gpu_memory_hints != self.preferences.gpu_memory_hints()
             || self.output_device != self.preferences.output_device_name()
             || self.enable_openh264 != self.preferences.openh264_enabled()
             || self.log_filename_pattern != self.preferences.log_filename_pattern()
@@ -280,6 +333,143 @@ impl PreferencesDialog {
                 });
             if self.power_preference != previous {
                 self.power_preference_changed = true;
+            }
+        }
+        ui.end_row();
+
+        ui.label(text(locale, "gpu-memory-hints"));
+        if self.gpu_memory_hints_readonly {
+            ui.label(gpu_memory_hints_name(locale, self.gpu_memory_hints))
+                .on_hover_text(locked_text);
+        } else {
+            let previous = self.gpu_memory_hints;
+            ComboBox::from_id_salt("gpu-memory-hints")
+                .selected_text(gpu_memory_hints_name(locale, self.gpu_memory_hints))
+                .show_ui(ui, |ui| {
+                    for hints in [
+                        GpuMemoryHints::Performance,
+                        GpuMemoryHints::MemoryUsage,
+                        GpuMemoryHints::Compact,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.gpu_memory_hints,
+                            hints,
+                            gpu_memory_hints_name(locale, hints),
+                        );
+                    }
+                });
+            if self.gpu_memory_hints != previous {
+                self.gpu_memory_hints_changed = true;
+            }
+        }
+        ui.end_row();
+
+        ui.label(text(locale, "soft-filter-scale"))
+            .on_hover_text(text(locale, "soft-filter-scale-description"));
+        if self.soft_filter_scale_readonly {
+            ui.label(soft_filter_scale_name(locale, self.soft_filter_scale))
+                .on_hover_text(locked_text);
+        } else {
+            let previous = self.soft_filter_scale;
+            ComboBox::from_id_salt("soft-filter-scale")
+                .selected_text(soft_filter_scale_name(locale, self.soft_filter_scale))
+                .show_ui(ui, |ui| {
+                    for option in [None, Some(100), Some(75), Some(50)] {
+                        ui.selectable_value(
+                            &mut self.soft_filter_scale,
+                            option,
+                            soft_filter_scale_name(locale, option),
+                        );
+                    }
+                });
+            if self.soft_filter_scale != previous {
+                self.soft_filter_scale_changed = true;
+            }
+        }
+        ui.end_row();
+
+        ui.label(text(locale, "max-msaa"));
+        if self.max_msaa_readonly {
+            ui.label(max_msaa_name(locale, self.max_msaa))
+                .on_hover_text(locked_text);
+        } else {
+            let previous = self.max_msaa;
+            ComboBox::from_id_salt("max-msaa")
+                .selected_text(max_msaa_name(locale, self.max_msaa))
+                .show_ui(ui, |ui| {
+                    for option in [None, Some(1), Some(2), Some(4), Some(8)] {
+                        ui.selectable_value(
+                            &mut self.max_msaa,
+                            option,
+                            max_msaa_name(locale, option),
+                        );
+                    }
+                });
+            if self.max_msaa != previous {
+                self.max_msaa_changed = true;
+            }
+        }
+        ui.end_row();
+
+        ui.label(text(locale, "default-quality"));
+        if self.default_quality_readonly {
+            ui.label(default_quality_name(locale, self.default_quality))
+                .on_hover_text(locked_text);
+        } else {
+            let previous = self.default_quality;
+            ComboBox::from_id_salt("default-quality")
+                .selected_text(default_quality_name(locale, self.default_quality))
+                .show_ui(ui, |ui| {
+                    for option in [
+                        None,
+                        Some(StageQuality::Low),
+                        Some(StageQuality::Medium),
+                        Some(StageQuality::High),
+                        Some(StageQuality::Best),
+                        Some(StageQuality::High8x8),
+                        Some(StageQuality::High16x16),
+                    ] {
+                        ui.selectable_value(
+                            &mut self.default_quality,
+                            option,
+                            default_quality_name(locale, option),
+                        );
+                    }
+                });
+            if self.default_quality != previous {
+                self.default_quality_changed = true;
+            }
+        }
+        ui.end_row();
+
+        ui.label(text(locale, "default-framerate"));
+        if self.default_frame_rate_readonly {
+            let label = if self.default_frame_rate_enabled {
+                Cow::Owned(format!(
+                    "{}{}",
+                    self.default_frame_rate,
+                    text(locale, "custom-framerate-suffix")
+                ))
+            } else {
+                text(locale, "default-framerate-movie")
+            };
+            ui.label(label).on_hover_text(locked_text);
+        } else {
+            let prev_enabled = self.default_frame_rate_enabled;
+            let prev_fps = self.default_frame_rate;
+            ui.horizontal(|ui| {
+                Checkbox::without_text(&mut self.default_frame_rate_enabled).ui(ui);
+                ui.add_enabled_ui(self.default_frame_rate_enabled, |ui| {
+                    Slider::new(&mut self.default_frame_rate, 1.0..=60.0)
+                        .step_by(1.0)
+                        .suffix(text(locale, "custom-framerate-suffix"))
+                        .ui(ui);
+                });
+            });
+            if self.default_frame_rate_enabled != prev_enabled
+                || (self.default_frame_rate - prev_fps).abs() > f64::EPSILON
+            {
+                self.default_frame_rate_changed = true;
             }
         }
         ui.end_row();
@@ -611,6 +801,26 @@ impl PreferencesDialog {
             if self.power_preference_changed {
                 preferences.set_graphics_power_preference(self.power_preference);
             }
+            if self.gpu_memory_hints_changed {
+                preferences.set_gpu_memory_hints(self.gpu_memory_hints);
+            }
+            if self.soft_filter_scale_changed {
+                preferences.set_soft_filter_scale(self.soft_filter_scale);
+            }
+            if self.max_msaa_changed {
+                preferences.set_max_msaa(self.max_msaa);
+            }
+            if self.default_quality_changed {
+                preferences.set_default_quality(self.default_quality);
+            }
+            if self.default_frame_rate_changed {
+                let fps = if self.default_frame_rate_enabled {
+                    Some(self.default_frame_rate)
+                } else {
+                    None
+                };
+                preferences.set_default_frame_rate(fps);
+            }
             if self.language_changed {
                 preferences.set_language(self.language.clone());
             }
@@ -649,6 +859,14 @@ impl PreferencesDialog {
             // [NA] TODO: Better error handling... everywhere in desktop, really
             tracing::error!("Could not save preferences: {e}");
         }
+        if self.soft_filter_scale_changed {
+            self.descriptors
+                .filters
+                .set_soft_filter_scale_override(self.preferences.soft_filter_scale());
+        }
+        if self.max_msaa_changed {
+            ruffle_render_wgpu::set_configured_max_msaa(self.preferences.max_msaa());
+        }
     }
 }
 
@@ -669,6 +887,46 @@ fn graphics_power_name(
     match power_preference {
         PowerPreference::Low => text(locale, "graphics-power-low"),
         PowerPreference::High => text(locale, "graphics-power-high"),
+    }
+}
+
+fn gpu_memory_hints_name(locale: &LanguageIdentifier, hints: GpuMemoryHints) -> Cow<'_, str> {
+    match hints {
+        GpuMemoryHints::Performance => text(locale, "gpu-memory-hints-performance"),
+        GpuMemoryHints::MemoryUsage => text(locale, "gpu-memory-hints-memory"),
+        GpuMemoryHints::Compact => text(locale, "gpu-memory-hints-compact"),
+    }
+}
+
+fn soft_filter_scale_name(locale: &LanguageIdentifier, scale: Option<u8>) -> Cow<'_, str> {
+    match scale {
+        None => text(locale, "soft-filter-scale-auto"),
+        Some(percent) => Cow::Owned(format!("{percent}%")),
+    }
+}
+
+fn max_msaa_name(locale: &LanguageIdentifier, samples: Option<u32>) -> Cow<'_, str> {
+    match samples {
+        None => text(locale, "max-msaa-auto"),
+        Some(1) => text(locale, "max-msaa-off"),
+        Some(count) => Cow::Owned(format!("{count}x")),
+    }
+}
+
+fn default_quality_name(
+    locale: &LanguageIdentifier,
+    quality: Option<StageQuality>,
+) -> Cow<'_, str> {
+    match quality {
+        None => text(locale, "default-quality-movie"),
+        Some(StageQuality::Low) => text(locale, "quality-low"),
+        Some(StageQuality::Medium) => text(locale, "quality-medium"),
+        Some(StageQuality::High) => text(locale, "quality-high"),
+        Some(StageQuality::Best) => text(locale, "quality-best"),
+        Some(StageQuality::High8x8) => text(locale, "quality-high8x8"),
+        Some(StageQuality::High8x8Linear) => text(locale, "quality-high8x8linear"),
+        Some(StageQuality::High16x16) => text(locale, "quality-high16x16"),
+        Some(StageQuality::High16x16Linear) => text(locale, "quality-high16x16linear"),
     }
 }
 

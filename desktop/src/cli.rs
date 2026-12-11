@@ -9,7 +9,7 @@ use ruffle_core::config::Letterbox;
 use ruffle_core::events::{GamepadButton, KeyCode};
 use ruffle_core::{LoadBehavior, PlayerRuntime, StageAlign, StageScaleMode};
 use ruffle_render::quality::StageQuality;
-use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
+use ruffle_render_wgpu::clap::{GpuMemoryHints, GraphicsBackend, PowerPreference};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -110,6 +110,22 @@ pub struct Opt {
     /// Default quality of the movie.
     #[clap(long, short)]
     pub quality: Option<StageQuality>,
+
+    /// Glow/drop-shadow blur resolution in percent: 100, 75 or 50.
+    /// Source images and final composites keep their original resolution.
+    /// Overrides RUFFLE_GPU_SOFT_FILTER_SCALE and saved preference.
+    #[clap(long, value_name = "PERCENT", value_parser(parse_soft_filter_scale))]
+    pub soft_filter_scale: Option<u8>,
+
+    /// Maximum MSAA sample count (1, 2, 4, 8, or 16).
+    /// Overrides automatic 2x capping at QHD/4K and saved preference.
+    #[clap(long, value_name = "SAMPLES", value_parser(parse_max_msaa))]
+    pub max_msaa: Option<u32>,
+
+    /// GPU memory allocation strategy hint (performance, memory, or compact).
+    /// This option temporarily overrides any stored preference.
+    #[clap(long)]
+    pub gpu_memory_hints: Option<GpuMemoryHints>,
 
     /// The alignment of the stage.
     #[clap(long, short, value_parser(parse_align))]
@@ -274,6 +290,24 @@ fn parse_align(value: &str) -> Result<StageAlign, Error> {
     value
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid stage alignment"))
+}
+
+fn parse_soft_filter_scale(value: &str) -> Result<u8, Error> {
+    match value.trim().parse::<u8>() {
+        Ok(v @ (50 | 75 | 100)) => Ok(v),
+        _ => Err(anyhow::anyhow!(
+            "Invalid soft filter scale `{value}`: expected 50, 75, or 100"
+        )),
+    }
+}
+
+fn parse_max_msaa(value: &str) -> Result<u32, Error> {
+    match value.trim().parse::<u32>() {
+        Ok(v @ (1 | 2 | 4 | 8 | 16)) => Ok(v),
+        _ => Err(anyhow::anyhow!(
+            "Invalid max MSAA `{value}`: expected 1, 2, 4, 8, or 16"
+        )),
+    }
 }
 
 fn parse_gamepad_button(mapping: &str) -> Result<(GamepadButton, KeyCode), Error> {
