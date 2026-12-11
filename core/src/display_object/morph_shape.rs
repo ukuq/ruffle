@@ -1,5 +1,6 @@
 use crate::avm1::Object as Avm1Object;
 use crate::avm2::StageObject as Avm2StageObject;
+use crate::cache_policy::{cache_clock_ms, is_idle_expired};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::library::MovieLibrarySource;
@@ -12,7 +13,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use swf::{CharacterId, Color, Fixed8, Fixed16, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
@@ -56,6 +57,33 @@ impl<'gc> MorphShape<'gc> {
 
     pub fn instantiate(self, gc_context: &Mutation<'gc>) -> Self {
         Self(Gc::new(gc_context, (*self.0).clone()))
+    }
+
+    /// Drops cached GPU `ShapeHandle`s across all morph frames while preserving
+    /// interpolated geometry/bounds for bounds & hit tests.
+    pub fn clear_shape_handles(self) -> usize {
+        let shared = self.0.shared.get();
+        let mut frames = shared.frames.borrow_mut();
+        let mut evicted = 0;
+        for frame in frames.values_mut() {
+            if frame.shape_handle.take().is_some() {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Drops cached GPU `ShapeHandle`s if this morph shape has been idle for `idle_ms`.
+    pub fn evict_shape_handles_if_idle(self, now_ms: u64, idle_ms: u64) -> usize {
+        let shared = self.0.shared.get();
+        if shared.frames.borrow().is_empty() {
+            return 0;
+        }
+        if is_idle_expired(shared.last_used_ms.get(), now_ms, idle_ms) {
+            self.clear_shape_handles()
+        } else {
+            0
+        }
     }
 }
 
@@ -204,6 +232,9 @@ pub struct MorphShapeShared<'gc> {
 
     #[collect(require_static)]
     frames: RefCell<fnv::FnvHashMap<u16, Frame>>,
+
+    #[collect(require_static)]
+    last_used_ms: Cell<u64>,
 }
 
 impl<'gc> MorphShapeShared<'gc> {
@@ -213,6 +244,7 @@ impl<'gc> MorphShapeShared<'gc> {
             start: swf_tag.start.clone(),
             end: swf_tag.end.clone(),
             frames: RefCell::new(fnv::FnvHashMap::default()),
+            last_used_ms: Cell::new(0),
             movie,
         }
     }
@@ -231,6 +263,7 @@ impl<'gc> MorphShapeShared<'gc> {
     /// Retrieves the `ShapeHandle` for the given ratio.
     /// Lazily initializes and tessellates the shape if it does not yet exist.
     fn get_shape(&self, context: &mut RenderContext<'_, 'gc>, ratio: u16) -> ShapeHandle {
+        self.last_used_ms.set(cache_clock_ms());
         let mut frame = self.get_frame(ratio);
         if let Some(handle) = frame.shape_handle.clone() {
             handle

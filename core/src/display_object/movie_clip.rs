@@ -2451,6 +2451,10 @@ impl<'gc> MovieClip<'gc> {
     /// This happens if a MovieClip has been unloaded. The state is then changed one
     /// frame after the command to unload the MovieClip has been read.
     fn transform_to_unloaded_state(self, context: &mut UpdateContext<'gc>) {
+        let old_movie = self.movie();
+        if !SwfMovie::ptr_eq(&old_movie, &context.root_swf) {
+            context.library.evict_movie_render_caches(old_movie);
+        }
         let movie = if let Some(DisplayObject::MovieClip(parent_mc)) = self.parent() {
             let parent_movie = parent_mc.movie();
             let parent_version = parent_movie.version();

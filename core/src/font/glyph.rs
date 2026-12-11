@@ -1,3 +1,4 @@
+use crate::cache_policy::{cache_clock_ms, is_idle_expired};
 use crate::context::RenderContext;
 use crate::drawing::Drawing;
 use crate::font::FontAtlasGlyph;
@@ -133,6 +134,20 @@ impl GlyphShape {
             GlyphShape::None => None,
         }
     }
+
+    pub fn evict_gpu_handle(&self) -> bool {
+        match self {
+            GlyphShape::Swf(glyph) => {
+                if let SwfGlyphOrShape::Shape { handle, .. } = &mut *glyph.borrow_mut() {
+                    handle.take().is_some()
+                } else {
+                    false
+                }
+            }
+            GlyphShape::Drawing(drawing) => drawing.clear_render_handle(),
+            GlyphShape::Bitmap(_) | GlyphShape::AtlasGlyph(_) | GlyphShape::None => false,
+        }
+    }
 }
 
 /// A Bitmap that can be registered to a RenderBackend.
@@ -211,6 +226,9 @@ pub struct Glyph {
 
     // The character this glyph represents.
     character: char,
+
+    // Monotonic timestamp (ms) when `glyph_render_data` was last queried.
+    last_used_ms: Cell<u64>,
 }
 
 impl Glyph {
@@ -221,6 +239,7 @@ impl Glyph {
             advance: Twips::ZERO,
             has_native_color: false,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -230,6 +249,7 @@ impl Glyph {
             advance,
             has_native_color: false,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -248,6 +268,7 @@ impl Glyph {
             advance,
             has_native_color,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -257,6 +278,7 @@ impl Glyph {
             shape: GlyphShape::Swf(Box::new(RefCell::new(SwfGlyphOrShape::Glyph(swf_glyph)))),
             has_native_color: false,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -283,6 +305,7 @@ impl Glyph {
             advance,
             has_native_color,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -306,6 +329,7 @@ impl Glyph {
             advance,
             has_native_color,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -315,6 +339,7 @@ impl Glyph {
             advance,
             has_native_color: false,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
@@ -329,11 +354,27 @@ impl Glyph {
             advance,
             has_native_color,
             character,
+            last_used_ms: Cell::new(0),
         }
     }
 
     pub fn glyph_render_data(&self, renderer: &mut dyn RenderBackend) -> Option<GlyphRenderData> {
+        self.last_used_ms.set(cache_clock_ms());
         self.shape.register(renderer)
+    }
+
+    /// Drops the cached GPU `ShapeHandle` for this glyph while preserving vector outlines.
+    pub fn evict_gpu_handle(&self) -> bool {
+        self.shape.evict_gpu_handle()
+    }
+
+    /// Drops the cached GPU `ShapeHandle` if this glyph has been idle for at least `idle_ms`.
+    pub fn evict_gpu_handle_if_idle(&self, now_ms: u64, idle_ms: u64) -> bool {
+        if is_idle_expired(self.last_used_ms.get(), now_ms, idle_ms) {
+            self.shape.evict_gpu_handle()
+        } else {
+            false
+        }
     }
 
     pub fn hit_test(&self, point: Point<Twips>, local_matrix: &Matrix) -> bool {

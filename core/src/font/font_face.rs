@@ -456,4 +456,36 @@ impl FontFace {
 
         Twips::ZERO
     }
+
+    /// Scans up to `max_scan` initialized glyph slots starting at `*cursor` and evicts
+    /// up to `max_evict` idle GPU `ShapeHandle`s (preserving vector outlines & text).
+    /// Returns `(scanned, evicted)`.
+    pub fn evict_idle_glyphs_bounded(
+        &self,
+        now_ms: u64,
+        idle_ms: u64,
+        cursor: &mut usize,
+        max_scan: usize,
+        max_evict: usize,
+    ) -> (usize, usize) {
+        let len = self.glyphs.len();
+        if len == 0 || max_scan == 0 || max_evict == 0 {
+            return (0, 0);
+        }
+        let mut scanned = 0;
+        let mut evicted = 0;
+        let limit = max_scan.min(len);
+        let mut idx = *cursor % len;
+        while scanned < limit && evicted < max_evict {
+            if let Some(Some(glyph)) = self.glyphs[idx].get()
+                && glyph.evict_gpu_handle_if_idle(now_ms, idle_ms)
+            {
+                evicted += 1;
+            }
+            scanned += 1;
+            idx = (idx + 1) % len;
+        }
+        *cursor = idx;
+        (scanned, evicted)
+    }
 }

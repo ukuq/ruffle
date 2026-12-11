@@ -299,6 +299,13 @@ impl<'gc> LoaderInfoObject<'gc> {
             Avm2::dispatch_event(context, unload_evt, self.into());
         }
 
+        // Capture any loaded child SWF before replacing the loader stream so we
+        // can immediately release its GPU render caches (bitmaps, shape meshes, glyphs).
+        let unloaded_movie = match self.0.loaded_stream.get() {
+            LoaderStream::Swf(swf, _) if !SwfMovie::ptr_eq(&swf, &context.root_swf) => Some(swf),
+            _ => None,
+        };
+
         // Reset properties
         let movie = &context.root_swf;
         let empty_swf = SwfMovie::new(
@@ -313,6 +320,10 @@ impl<'gc> LoaderInfoObject<'gc> {
         // Remove the Loader's content element if it exists.
         if let Some(child) = content {
             loader.remove_child(context, child);
+        }
+
+        if let Some(unloaded_movie) = unloaded_movie {
+            context.library.evict_movie_render_caches(unloaded_movie);
         }
     }
 }

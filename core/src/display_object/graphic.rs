@@ -3,6 +3,7 @@ use crate::avm2::{
     Activation as Avm2Activation, Avm2, ClassObject as Avm2ClassObject,
     StageObject as Avm2StageObject,
 };
+use crate::cache_policy::{cache_clock_ms, is_idle_expired};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::drawing::Drawing;
@@ -17,7 +18,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
-use std::cell::{OnceCell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
@@ -59,6 +60,7 @@ impl<'gc> Graphic<'gc> {
             shape: swf_shape,
             movie,
             scaled_handle: RefCell::new(TessellationCache::new()),
+            last_used_ms: Cell::new(0),
         };
 
         Graphic(Gc::new(
@@ -93,6 +95,7 @@ impl<'gc> Graphic<'gc> {
             },
             movie: *context.root_swf,
             scaled_handle: RefCell::new(TessellationCache::new()),
+            last_used_ms: Cell::new(0),
         };
 
         Graphic(Gc::new(
@@ -135,6 +138,7 @@ impl<'gc> Graphic<'gc> {
         // Since graphics are created from a shared shape, we may be able to reuse a
         // cached tessellation from another instance at a similar scale.
         let shared = self.0.shared.get();
+        shared.last_used_ms.set(cache_clock_ms());
 
         {
             let mut cache = shared.scaled_handle.borrow_mut();
@@ -167,6 +171,24 @@ impl<'gc> Graphic<'gc> {
         }
 
         new_handle
+    }
+
+    /// Drops all cached tessellated GPU shape handles (re-tessellates on demand).
+    pub fn clear_tessellation_cache(self) -> usize {
+        self.0.shared.get().scaled_handle.borrow_mut().clear()
+    }
+
+    /// Drops cached tessellated GPU shape handles if idle for at least `idle_ms`.
+    pub fn evict_tessellation_if_idle(self, now_ms: u64, idle_ms: u64) -> usize {
+        let shared = self.0.shared.get();
+        if shared.scaled_handle.borrow().len() == 0 {
+            return 0;
+        }
+        if is_idle_expired(shared.last_used_ms.get(), now_ms, idle_ms) {
+            shared.scaled_handle.borrow_mut().clear()
+        } else {
+            0
+        }
     }
 }
 
@@ -343,4 +365,7 @@ struct GraphicShared<'gc> {
 
     #[collect(require_static)]
     scaled_handle: RefCell<TessellationCache>,
+
+    #[collect(require_static)]
+    last_used_ms: Cell<u64>,
 }

@@ -18,6 +18,7 @@ mod avm2;
 mod avm_rng;
 mod binary_data;
 pub mod bitmap;
+pub mod cache_policy;
 mod character;
 pub mod context;
 pub mod context_menu;

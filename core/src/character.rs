@@ -1,7 +1,8 @@
-use std::cell::OnceCell;
+use std::cell::{Cell, RefCell};
 
 use crate::backend::audio::SoundHandle;
 use crate::binary_data::BinaryData;
+use crate::cache_policy::{cache_clock_ms, is_idle_expired};
 use crate::display_object::{
     Avm1Button, Avm2Button, BitmapClass, EditText, Graphic, MorphShape, MovieClip, Text, Video,
 };
@@ -39,7 +40,10 @@ pub struct BitmapCharacter<'gc> {
     compressed: CompressedBitmap,
     /// A lazily constructed GPU handle, used when performing fills with this bitmap
     #[collect(require_static)]
-    handle: OnceCell<BitmapHandle>,
+    handle: RefCell<Option<BitmapHandle>>,
+    /// Monotonic millisecond timestamp when `bitmap_handle` was last accessed.
+    #[collect(require_static)]
+    last_used_ms: Cell<u64>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
@@ -49,7 +53,8 @@ impl<'gc> BitmapCharacter<'gc> {
     pub fn new(compressed: CompressedBitmap) -> Self {
         Self {
             compressed,
-            handle: OnceCell::default(),
+            handle: RefCell::new(None),
+            last_used_ms: Cell::new(0),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
         }
     }
@@ -70,15 +75,31 @@ impl<'gc> BitmapCharacter<'gc> {
         &self,
         backend: &mut dyn RenderBackend,
     ) -> Result<BitmapHandle, RenderError> {
-        // FIXME - use `OnceCell::get_or_try_init` when stabilized.
-        if let Some(handle) = self.handle.get() {
+        self.last_used_ms.set(cache_clock_ms());
+        if let Some(handle) = self.handle.borrow().as_ref() {
             return Ok(handle.clone());
         }
         let decoded = self.compressed.decode()?;
         let new_handle = backend.register_bitmap(decoded)?;
-        // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
-        self.handle.set(new_handle.clone()).unwrap();
+        *self.handle.borrow_mut() = Some(new_handle.clone());
         Ok(new_handle)
+    }
+
+    /// Drops the cached GPU texture handle (will be re-decoded from compressed bytes on demand).
+    pub fn clear_cached_handle(&self) -> bool {
+        self.handle.borrow_mut().take().is_some()
+    }
+
+    /// Drops the cached GPU texture handle if it has been idle for at least `idle_ms`.
+    pub fn evict_cached_handle_if_idle(&self, now_ms: u64, idle_ms: u64) -> bool {
+        if self.handle.borrow().is_none() {
+            return false;
+        }
+        if is_idle_expired(self.last_used_ms.get(), now_ms, idle_ms) {
+            self.handle.borrow_mut().take().is_some()
+        } else {
+            false
+        }
     }
 }
 
