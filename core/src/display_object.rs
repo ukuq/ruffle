@@ -62,7 +62,7 @@ pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
 pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
-use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
+use ruffle_render::bitmap::{BitmapInfo, PixelRegion, PixelSnapping};
 use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
@@ -89,6 +89,45 @@ use self::loader_display::LoaderDisplayWeak;
 /// Flash isn't very good at always recognising when it should be invalidated,
 /// and there's cases such as changing the blend mode which don't always trigger it.
 ///
+const STAMP_BUCKET_LADDER: [u32; 17] = [
+    16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024,
+];
+
+/// Quantizes a `BitmapCache` texture dimension onto a fine-grained 17-step
+/// 1.25x–1.33x reuse ladder (up to 1024, then 128-aligned, capped at 8190) so
+/// dynamically resizing/filtered objects reuse their GPU texture in-place.
+pub(crate) fn bucket_stamp_dim(n: u32) -> u32 {
+    let n = n.max(1);
+    for &bucket in &STAMP_BUCKET_LADDER {
+        if n <= bucket {
+            return bucket;
+        }
+    }
+    n.saturating_add(127)
+        .saturating_div(128)
+        .saturating_mul(128)
+        .min(8190)
+}
+
+fn bucket_stamp_dimensions(actual_width: u32, actual_height: u32, swf_version: u8) -> (u32, u32) {
+    if actual_width == 0 || actual_height == 0 {
+        return (actual_width, actual_height);
+    }
+    let bw = bucket_stamp_dim(actual_width);
+    let bh = bucket_stamp_dim(actual_height);
+    let fits = if swf_version > 9 {
+        let total = u64::from(bw).saturating_mul(u64::from(bh));
+        bw < 8191 && bh < 8191 && total < 16_777_215
+    } else {
+        bw < 2880 && bh < 2880
+    };
+    if fits {
+        (bw, bh)
+    } else {
+        (actual_width, actual_height)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BitmapCache {
     /// The `Matrix.a` value that was last used with this cache
@@ -105,6 +144,12 @@ pub struct BitmapCache {
 
     /// The height of the original bitmap, pre-filters
     source_height: u32,
+
+    /// The logical width of the rendered content, post-filters (<= bitmap.width)
+    actual_width: u32,
+
+    /// The logical height of the rendered content, post-filters (<= bitmap.height)
+    actual_height: u32,
 
     /// The offset used to draw the final bitmap (i.e. if a filter increases the size)
     draw_offset: Point<i32>,
@@ -154,14 +199,10 @@ impl BitmapCache {
         self.matrix_d = matrix.d;
         self.source_width = source_width;
         self.source_height = source_height;
+        self.actual_width = actual_width;
+        self.actual_height = actual_height;
         self.draw_offset = draw_offset;
-        if let Some(current) = &mut self.bitmap
-            && current.width == actual_width
-            && current.height == actual_height
-            && Arc::strong_count(&current.handle.0) == 1
-        {
-            return; // No need to resize it (exclusively owned)
-        }
+
         let acceptable_size = if swf_version > 9 {
             let total = u64::from(actual_width).saturating_mul(u64::from(actual_height));
             actual_width < 8191 && actual_height < 8191 && total < 16777215
@@ -169,15 +210,30 @@ impl BitmapCache {
             actual_width < 2880 && actual_height < 2880
         };
 
-        if renderer.is_offscreen_supported()
-            && let Some(actual_width) = NonZero::new(actual_width)
-            && let Some(actual_height) = NonZero::new(actual_height)
-            && acceptable_size
+        if !acceptable_size || actual_width == 0 || actual_height == 0 {
+            self.bitmap = None;
+            return;
+        }
+
+        let (bucket_width, bucket_height) =
+            bucket_stamp_dimensions(actual_width, actual_height, swf_version);
+
+        if let Some(current) = &mut self.bitmap
+            && current.width == bucket_width
+            && current.height == bucket_height
+            && Arc::strong_count(&current.handle.0) == 1
         {
-            let handle = renderer.create_empty_texture(actual_width, actual_height);
+            return; // Same bucket and exclusively owned — reuse GPU texture in-place
+        }
+
+        if renderer.is_offscreen_supported()
+            && let Some(tex_width) = NonZero::new(bucket_width)
+            && let Some(tex_height) = NonZero::new(bucket_height)
+        {
+            let handle = renderer.create_empty_texture(tex_width, tex_height);
             self.bitmap = handle.ok().map(|handle| BitmapInfo {
-                width: actual_width.get(),
-                height: actual_height.get(),
+                width: tex_width.get(),
+                height: tex_height.get(),
                 handle,
             });
         } else {
@@ -187,11 +243,14 @@ impl BitmapCache {
 
     /// Adopts a shared cached bitmap (e.g. from `FilterStampCache`) without
     /// allocating a new GPU texture.
+    #[expect(clippy::too_many_arguments)]
     fn adopt_shared_bitmap(
         &mut self,
         matrix: Matrix,
         source_width: u32,
         source_height: u32,
+        actual_width: u32,
+        actual_height: u32,
         draw_offset: Point<i32>,
         bitmap: BitmapInfo,
     ) {
@@ -201,6 +260,8 @@ impl BitmapCache {
         self.matrix_d = matrix.d;
         self.source_width = source_width;
         self.source_height = source_height;
+        self.actual_width = actual_width;
+        self.actual_height = actual_height;
         self.draw_offset = draw_offset;
         self.bitmap = Some(bitmap);
     }
@@ -981,6 +1042,8 @@ impl BoundsMode {
 
 struct DrawCacheInfo {
     bitmap: BitmapInfo,
+    actual_width: u32,
+    actual_height: u32,
     dirty: bool,
     base_transform: Transform,
     bounds: Rectangle<Twips>,
@@ -1299,6 +1362,22 @@ mod tests {
         assert_eq!(hits[0].0, Point::new(px(100), px(100)));
         assert_eq!(hits[0].1 * point, Point::new(px(50), px(50)));
     }
+
+    #[test]
+    fn bucket_stamp_dim_matches_17_tier_ladder() {
+        assert_eq!(bucket_stamp_dim(1), 16);
+        assert_eq!(bucket_stamp_dim(16), 16);
+        assert_eq!(bucket_stamp_dim(17), 24);
+        assert_eq!(bucket_stamp_dim(121), 128);
+        assert_eq!(bucket_stamp_dim(128), 128);
+        assert_eq!(bucket_stamp_dim(129), 160);
+        assert_eq!(bucket_stamp_dim(769), 1024);
+        assert_eq!(bucket_stamp_dim(1025), 1152);
+        assert_eq!(bucket_stamp_dim(9000), 8190);
+        // SWF <= 9 respects 2880px limit by falling back to exact size.
+        assert_eq!(bucket_stamp_dimensions(2850, 100, 9), (2850, 100));
+        assert_eq!(bucket_stamp_dimensions(121, 83, 10), (128, 96));
+    }
 }
 
 pub fn render_base<'gc>(
@@ -1404,6 +1483,8 @@ pub fn render_base<'gc>(
                         );
                         cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                             bitmap,
+                            actual_width: cache.actual_width,
+                            actual_height: cache.actual_height,
                             dirty: true,
                             base_transform: base_transform.clone(),
                             bounds,
@@ -1414,6 +1495,8 @@ pub fn render_base<'gc>(
                 } else {
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         bitmap,
+                        actual_width: cache.actual_width,
+                        actual_height: cache.actual_height,
                         dirty: false,
                         base_transform: base_transform.clone(),
                         bounds,
@@ -1489,12 +1572,16 @@ pub fn render_base<'gc>(
                             base_transform.matrix,
                             width,
                             height,
+                            actual_width,
+                            actual_height,
                             draw_offset,
                             cached_bitmap.clone(),
                         );
                     }
                     cache_info = Some(DrawCacheInfo {
                         bitmap: cached_bitmap,
+                        actual_width,
+                        actual_height,
                         dirty: false,
                         base_transform,
                         bounds,
@@ -1536,12 +1623,15 @@ pub fn render_base<'gc>(
                         }
                         offscreen_context.cache_draws.push(BitmapCacheEntry {
                             handle: bitmap.handle.clone(),
+                            size: (actual_width, actual_height),
                             commands: offscreen_context.commands,
                             clear,
                             filters,
                         });
                         cache_info = Some(DrawCacheInfo {
                             bitmap,
+                            actual_width,
+                            actual_height,
                             // Already queued into cache_draws above
                             dirty: false,
                             base_transform,
@@ -1598,6 +1688,7 @@ pub fn render_base<'gc>(
             render_self_with_scaling_grid(this, &mut offscreen_context, &options);
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),
+                size: (cache_info.actual_width, cache_info.actual_height),
                 commands: offscreen_context.commands,
                 clear: this.opaque_background().unwrap_or_default(),
                 filters: cache_info.filters,
@@ -1609,7 +1700,14 @@ pub fn render_base<'gc>(
             this,
             context,
             |context| {
-                let region = cache_info.bitmap.full_region();
+                let logical_w = cache_info.actual_width.clamp(1, cache_info.bitmap.width);
+                let logical_h = cache_info.actual_height.clamp(1, cache_info.bitmap.height);
+                let region = PixelRegion::for_whole_size(logical_w, logical_h);
+                // Avoid bilinear bleed from unused padding pixels inside bucketed textures.
+                // Since BitmapCache blits 1:1 with PixelSnapping::Always, nearest sampling
+                // is pixel-identical inside the logical subregion.
+                let smoothing = logical_w == cache_info.bitmap.width
+                    && logical_h == cache_info.bitmap.height;
                 context.commands.render_bitmap(
                     cache_info.bitmap.handle,
                     Transform {
@@ -1622,7 +1720,7 @@ pub fn render_base<'gc>(
                         perspective_projection: cache_info.base_transform.perspective_projection,
                         tz: cache_info.base_transform.tz,
                     },
-                    true,
+                    smoothing,
                     PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
                     region,
                 )

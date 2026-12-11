@@ -711,24 +711,28 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
-            let surface = Surface::new(
-                &self.descriptors,
-                self.surface.quality(),
-                texture.texture.width(),
-                texture.texture.height(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
+            let tex_w = texture.texture.width();
+            let tex_h = texture.texture.height();
+            let logical_w = entry.size.0.clamp(1, tex_w);
+            let logical_h = entry.size.1.clamp(1, tex_h);
+            let is_full_texture = logical_w == tex_w && logical_h == tex_h;
+            let clear_color = wgpu::Color {
+                r: f64::from(entry.clear.r) / 255.0,
+                g: f64::from(entry.clear.g) / 255.0,
+                b: f64::from(entry.clear.b) / 255.0,
+                a: f64::from(entry.clear.a) / 255.0,
+            };
+
             if entry.filters.is_empty() {
+                let surface = Surface::new(
+                    &self.descriptors,
+                    self.surface.quality(),
+                    tex_w,
+                    tex_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
                 surface.draw_commands(
-                    RenderTargetMode::ExistingWithColor(
-                        texture.texture.clone(),
-                        wgpu::Color {
-                            r: f64::from(entry.clear.r) / 255.0,
-                            g: f64::from(entry.clear.g) / 255.0,
-                            b: f64::from(entry.clear.b) / 255.0,
-                            a: f64::from(entry.clear.a) / 255.0,
-                        },
-                    ),
+                    RenderTargetMode::ExistingWithColor(texture.texture.clone(), clear_color),
                     &self.descriptors,
                     &self.meshes,
                     entry.commands,
@@ -741,23 +745,26 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     &mut self.offscreen_texture_pool,
                 );
             } else {
+                let surface = Surface::new(
+                    &self.descriptors,
+                    self.surface.quality(),
+                    logical_w,
+                    logical_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
                 let mut scope = self
                     .profiler
                     .scope("Filters", &mut self.active_frame.command_encoder);
-                // We're relying on there being no impotent filters here,
-                // so that we can safely start by using the actual CAB texture.
-                // It's guaranteed that at least one filter would have used it and moved the target to something else,
-                // letting us safely copy back to it later.
+                // When the bucketed CAB texture matches the exact logical size, draw
+                // directly into it first; otherwise render into a pooled logical-size
+                // target so filters never bleed across bucket padding pixels.
+                let render_mode = if is_full_texture {
+                    RenderTargetMode::ExistingWithColor(texture.texture.clone(), clear_color)
+                } else {
+                    RenderTargetMode::FreshWithColor(clear_color)
+                };
                 let mut target = surface.draw_commands(
-                    RenderTargetMode::ExistingWithColor(
-                        texture.texture.clone(),
-                        wgpu::Color {
-                            r: f64::from(entry.clear.r) / 255.0,
-                            g: f64::from(entry.clear.g) / 255.0,
-                            b: f64::from(entry.clear.b) / 255.0,
-                            a: f64::from(entry.clear.a) / 255.0,
-                        },
-                    ),
+                    render_mode,
                     &self.descriptors,
                     &self.meshes,
                     entry.commands,
@@ -767,6 +774,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     LayerRef::None,
                     &mut self.offscreen_texture_pool,
                 );
+                target.ensure_cleared(&mut scope);
                 for filter in entry.filters {
                     target = self.descriptors.filters.apply(
                         &self.descriptors,
@@ -780,14 +788,37 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                         filter,
                     );
                 }
-                run_copy_pipeline(
-                    &self.descriptors,
-                    texture.texture.format(),
-                    &texture.view,
-                    target.color_view(),
-                    target.color_texture().sample_count(),
-                    &mut scope.scope("Copy filtered to CAB"),
-                );
+                let src_tex = target.color_texture();
+                if src_tex.sample_count() == 1 && src_tex.format() == texture.texture.format() {
+                    scope.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: src_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: logical_w,
+                            height: logical_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                } else {
+                    run_copy_pipeline(
+                        &self.descriptors,
+                        texture.texture.format(),
+                        &texture.view,
+                        target.color_view(),
+                        src_tex.sample_count(),
+                        &mut scope.scope("Copy filtered to CAB"),
+                    );
+                }
             }
             // Periodically flush GPU work to prevent OOM when many cache entries
             // accumulate (e.g. when a large container's cacheAsBitmap is skipped

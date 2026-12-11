@@ -20,6 +20,9 @@ use swf::{Color, Rectangle, Twips};
 
 pub struct BitmapCacheEntry {
     pub handle: BitmapHandle,
+    /// Logical `(width, height)` within `handle` (may be smaller than the
+    /// underlying bucketed texture dimensions).
+    pub size: (u32, u32),
     pub commands: CommandList,
     pub clear: Color,
     pub filters: Vec<Filter>,
