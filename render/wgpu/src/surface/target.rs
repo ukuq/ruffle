@@ -194,7 +194,7 @@ pub struct CommandTarget {
     blend_buffer: OnceCell<BlendBuffer>,
     resolve_buffer: Option<ResolveBuffer>,
     depth: OnceCell<StencilBuffer>,
-    globals: Arc<Globals>,
+    globals: Option<Arc<Globals>>,
     size: wgpu::Extent3d,
     format: wgpu::TextureFormat,
     sample_count: u32,
@@ -212,7 +212,54 @@ impl CommandTarget {
         render_target_mode: RenderTargetMode,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Self {
-        let globals = pool.get_globals(descriptors, size.width, size.height);
+        Self::new_inner(
+            descriptors,
+            pool,
+            size,
+            format,
+            sample_count,
+            render_target_mode,
+            encoder,
+            true,
+        )
+    }
+
+    /// Creates a `CommandTarget` for filter passes without allocating or looking
+    /// up a `Globals` uniform buffer / bind group.
+    pub fn new_filter_only(
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        render_target_mode: RenderTargetMode,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Self {
+        Self::new_inner(
+            descriptors,
+            pool,
+            size,
+            format,
+            sample_count,
+            render_target_mode,
+            encoder,
+            false,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn new_inner(
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        render_target_mode: RenderTargetMode,
+        encoder: &mut wgpu::CommandEncoder,
+        allocate_globals: bool,
+    ) -> Self {
+        let globals =
+            allocate_globals.then(|| pool.get_globals(descriptors, size.width, size.height));
 
         let mut make_pooled_frame_buffer = || {
             FrameBuffer::new(
@@ -338,7 +385,9 @@ impl CommandTarget {
     }
 
     pub fn globals(&self) -> &Globals {
-        &self.globals
+        self.globals
+            .as_deref()
+            .expect("Filter-only CommandTarget has no Globals")
     }
 
     pub fn color_attachments(&self) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -392,6 +441,25 @@ impl CommandTarget {
         pool: &mut TexturePool,
         encoder: &mut wgpu::CommandEncoder,
     ) -> &BlendBuffer {
+        self.update_blend_buffer_region(
+            descriptors,
+            pool,
+            encoder,
+            wgpu::Origin3d::ZERO,
+            self.frame_buffer.size(),
+        )
+    }
+
+    /// Copies only the specified sub-rectangle `(origin, copy_size)` of this target's
+    /// color texture into its lazily-allocated `BlendBuffer` at the same `(origin.x, origin.y)`.
+    pub fn update_blend_buffer_region(
+        &self,
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        encoder: &mut wgpu::CommandEncoder,
+        origin: wgpu::Origin3d,
+        copy_size: wgpu::Extent3d,
+    ) -> &BlendBuffer {
         let blend_buffer = self.blend_buffer.get_or_init(|| {
             BlendBuffer::new(
                 descriptors,
@@ -404,25 +472,27 @@ impl CommandTarget {
             )
         });
         self.ensure_cleared(encoder);
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: self
-                    .resolve_buffer
-                    .as_ref()
-                    .map(|b| b.texture())
-                    .unwrap_or_else(|| self.frame_buffer.texture()),
-                mip_level: 0,
-                origin: Default::default(),
-                aspect: Default::default(),
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: blend_buffer.texture(),
-                mip_level: 0,
-                origin: Default::default(),
-                aspect: Default::default(),
-            },
-            self.frame_buffer.size(),
-        );
+        if copy_size.width > 0 && copy_size.height > 0 {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: self
+                        .resolve_buffer
+                        .as_ref()
+                        .map(|b| b.texture())
+                        .unwrap_or_else(|| self.frame_buffer.texture()),
+                    mip_level: 0,
+                    origin,
+                    aspect: Default::default(),
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: blend_buffer.texture(),
+                    mip_level: 0,
+                    origin,
+                    aspect: Default::default(),
+                },
+                copy_size,
+            );
+        }
         blend_buffer
     }
 

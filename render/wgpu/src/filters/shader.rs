@@ -33,7 +33,7 @@ impl ShaderFilter {
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
 
-        let target = CommandTarget::new(
+        let target = CommandTarget::new_filter_only(
             descriptors,
             texture_pool,
             wgpu::Extent3d {

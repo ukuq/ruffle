@@ -5,6 +5,7 @@ struct Filter {
     bevel_type: u32,
     knockout: u32,
     composite_source: u32,
+    blur_uv_bounds: vec4<f32>,
 }
 
 @group(0) @binding(0) var texture: texture_2d<f32>;
@@ -51,10 +52,18 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let outer = filter_args.bevel_type == 0u || filter_args.bevel_type == 2u;
     let inner = filter_args.bevel_type == 1u || filter_args.bevel_type == 2u;
 
-    if (in.blur_uv_left.x < 0.0 || in.blur_uv_left.x > 1.0 || in.blur_uv_left.y < 0.0 || in.blur_uv_left.y > 1.0) {
+    if (in.blur_uv_left.x < filter_args.blur_uv_bounds.x
+        || in.blur_uv_left.x > filter_args.blur_uv_bounds.z
+        || in.blur_uv_left.y < filter_args.blur_uv_bounds.y
+        || in.blur_uv_left.y > filter_args.blur_uv_bounds.w)
+    {
         blur_left = 0.0;
     }
-    if (in.blur_uv_right.x < 0.0 || in.blur_uv_right.x > 1.0 || in.blur_uv_right.y < 0.0 || in.blur_uv_right.y > 1.0) {
+    if (in.blur_uv_right.x < filter_args.blur_uv_bounds.x
+        || in.blur_uv_right.x > filter_args.blur_uv_bounds.z
+        || in.blur_uv_right.y < filter_args.blur_uv_bounds.y
+        || in.blur_uv_right.y > filter_args.blur_uv_bounds.w)
+    {
         blur_right = 0.0;
     }
 

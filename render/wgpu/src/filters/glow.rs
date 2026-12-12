@@ -1,7 +1,7 @@
 use crate::backend::RenderTargetMode;
 use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
-use crate::filters::blur::BlurFilter;
+use crate::filters::blur::{BlurFilter, BlurredSubregion};
 use crate::filters::{
     FilterSource, FilterVertexWithBlur, VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_BLUR,
 };
@@ -20,6 +20,7 @@ struct GlowUniform {
     inner: u32,            // a wasteful bool, but we need to be aligned anyway
     knockout: u32,         // a wasteful bool, but we need to be aligned anyway
     composite_source: u32, // undocumented flash feature, another bool
+    blur_uv_bounds: [f32; 4],
 }
 
 pub struct GlowFilter {
@@ -68,13 +69,19 @@ impl GlowFilter {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         multisampled: false,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
-            label: create_debug_label!("Blur filter binds").as_deref(),
+            label: create_debug_label!("Glow filter binds").as_deref(),
         });
 
         let vertices_size = std::mem::size_of::<[FilterVertexWithBlur; 4]>() as u64;
@@ -161,28 +168,89 @@ impl GlowFilter {
         filter: &GlowFilterArgs,
         blur_filter: &BlurFilter,
         blur_offset: (f32, f32),
+        soft_filter_scale: f32,
     ) -> CommandTarget {
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
-        let blurred = blur_filter.apply(
+        let blurred = blur_filter.apply_bucketed(
             descriptors,
             texture_pool,
             draw_encoder,
             staging_belt,
             source,
             &filter.inner_blur_filter(),
+            soft_filter_scale,
         );
-        let blurred_texture = if let Some(blurred) = &blurred {
-            blurred.ensure_cleared(draw_encoder);
-            blurred.color_texture()
-        } else {
-            source.texture
-        };
-        let source_view = source.texture.create_view(&Default::default());
-        let blurred_view = blurred_texture.create_view(&Default::default());
+        let (blurred_view, vertices, blur_uv_bounds, use_linear_blur) =
+            if let Some(BlurredSubregion {
+                target: blurred_target,
+                logical_size,
+            }) = &blurred
+            {
+                blurred_target.ensure_cleared(draw_encoder);
+                let tex = blurred_target.color_texture();
+                let tex_w = tex.width() as f32;
+                let tex_h = tex.height() as f32;
+                let bw = logical_size.0 as f32;
+                let bh = logical_size.1 as f32;
+                let scale_x = bw / source.size.0.max(1) as f32;
+                let scale_y = bh / source.size.1.max(1) as f32;
+                let source_w = source.texture.width() as f32;
+                let source_h = source.texture.height() as f32;
+                let src_left = source.point.0 as f32 / source_w;
+                let src_top = source.point.1 as f32 / source_h;
+                let src_right = (source.point.0 + source.size.0) as f32 / source_w;
+                let src_bottom = (source.point.1 + source.size.1) as f32 / source_h;
 
-        let target = CommandTarget::new(
+                let blur_left = (blur_offset.0 * scale_x) / tex_w;
+                let blur_top = (blur_offset.1 * scale_y) / tex_h;
+                let blur_right = ((source.size.0 as f32 + blur_offset.0) * scale_x) / tex_w;
+                let blur_bottom = ((source.size.1 as f32 + blur_offset.1) * scale_y) / tex_h;
+
+                let verts = [
+                    FilterVertexWithBlur {
+                        position: [0.0, 0.0],
+                        source_uv: [src_left, src_top],
+                        blur_uv: [blur_left, blur_top],
+                    },
+                    FilterVertexWithBlur {
+                        position: [1.0, 0.0],
+                        source_uv: [src_right, src_top],
+                        blur_uv: [blur_right, blur_top],
+                    },
+                    FilterVertexWithBlur {
+                        position: [1.0, 1.0],
+                        source_uv: [src_right, src_bottom],
+                        blur_uv: [blur_right, blur_bottom],
+                    },
+                    FilterVertexWithBlur {
+                        position: [0.0, 1.0],
+                        source_uv: [src_left, src_bottom],
+                        blur_uv: [blur_left, blur_bottom],
+                    },
+                ];
+                let bounds = [0.0, 0.0, bw / tex_w, bh / tex_h];
+                let use_linear = *logical_size != source.size;
+                (blurred_target.color_view(), verts, bounds, use_linear)
+            } else {
+                let source_w = source.texture.width() as f32;
+                let source_h = source.texture.height() as f32;
+                let bounds = [
+                    source.point.0 as f32 / source_w,
+                    source.point.1 as f32 / source_h,
+                    (source.point.0 + source.size.0) as f32 / source_w,
+                    (source.point.1 + source.size.1) as f32 / source_h,
+                ];
+                (
+                    source.view,
+                    source.vertices_with_blur_offset(blur_offset),
+                    bounds,
+                    false,
+                )
+            };
+
+        let target = CommandTarget::new_filter_only(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
@@ -208,12 +276,11 @@ impl GlowFilter {
                 inner: if filter.is_inner() { 1 } else { 0 },
                 knockout: if filter.is_knockout() { 1 } else { 0 },
                 composite_source: if filter.composite_source() { 1 } else { 0 },
+                blur_uv_bounds,
             }]));
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[
-                source.vertices_with_blur_offset(blur_offset)
-            ]));
+            .copy_from_slice(bytemuck::cast_slice(&[vertices]));
         let filter_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -222,7 +289,7 @@ impl GlowFilter {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&source_view),
+                        resource: wgpu::BindingResource::TextureView(source.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -236,7 +303,15 @@ impl GlowFilter {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&blurred_view),
+                        resource: wgpu::BindingResource::TextureView(blurred_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(
+                            descriptors
+                                .bitmap_samplers
+                                .get_sampler(false, use_linear_blur),
+                        ),
                     },
                 ],
             });

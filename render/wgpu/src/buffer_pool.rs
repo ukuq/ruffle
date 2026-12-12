@@ -7,16 +7,207 @@ use std::sync::{Arc, Mutex, Weak};
 
 type PoolInner<T> = Mutex<Vec<T>>;
 type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
+type PooledTextureBuffer = BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>;
 
-#[derive(Debug, Default)]
+const MIB: u64 = 1024 * 1024;
+const MIN_DEFAULT_POOL_BUDGET_BYTES: u64 = 256 * MIB;
+const MAX_DEFAULT_POOL_BUDGET_BYTES: u64 = 512 * MIB;
+const MIN_PRESSURE_POLL_BYTES: u64 = 128 * MIB;
+const MAX_PRESSURE_POLL_BYTES: u64 = 512 * MIB;
+
+/// Threshold separating large scratch textures (e.g. full-screen MSAA targets)
+/// from small/medium bucketed scratch textures.
+const LARGE_TEXTURE_THRESHOLD_BYTES: u64 = 8 * MIB;
+/// Idle frame TTL for textures >= 8 MiB.
+pub const DEFAULT_LARGE_TEXTURE_IDLE_FRAMES: u64 = 15;
+/// Idle frame TTL for textures < 8 MiB.
+pub const DEFAULT_SMALL_TEXTURE_IDLE_FRAMES: u64 = 120;
+
+const FILTER_BUCKET_LADDER: [u32; 9] = [64, 128, 256, 384, 512, 768, 1024, 1536, 2048];
+
+/// Quantizes a filter scratch texture dimension onto a discrete reuse ladder
+/// so slightly varying object sizes share pooled GPU textures instead of
+/// causing continuous texture allocations and driver churn.
+pub fn bucket_filter_dim(dim: u32, max_dim: u32) -> u32 {
+    let clamped = dim.clamp(1, max_dim.max(1));
+    for &bucket in &FILTER_BUCKET_LADDER {
+        if clamped <= bucket {
+            return bucket.min(max_dim);
+        }
+    }
+    let aligned = (clamped.saturating_add(511)) & !511;
+    aligned.min(max_dim).max(clamped)
+}
+
+/// Computes the default VRAM byte budget for `TexturePool` based on viewport size,
+/// optionally overridden by `RUFFLE_GPU_TEXTURE_POOL_BUDGET_MB`.
+pub fn default_texture_pool_budget(width: u32, height: u32) -> u64 {
+    if let Ok(raw) = std::env::var("RUFFLE_GPU_TEXTURE_POOL_BUDGET_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+    {
+        return mb.saturating_mul(MIB);
+    }
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(48)
+        .clamp(MIN_DEFAULT_POOL_BUDGET_BYTES, MAX_DEFAULT_POOL_BUDGET_BYTES)
+}
+
+/// Estimates the GPU memory footprint of a 2D texture in bytes.
+pub fn estimate_texture_bytes(
+    size: wgpu::Extent3d,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> u64 {
+    let bytes_per_pixel = u64::from(format.block_copy_size(None).unwrap_or(4));
+    u64::from(size.width)
+        .saturating_mul(u64::from(size.height))
+        .saturating_mul(u64::from(size.depth_or_array_layers.max(1)))
+        .saturating_mul(bytes_per_pixel)
+        .saturating_mul(u64::from(sample_count.max(1)))
+}
+
+#[derive(Debug)]
+struct TexturePoolBucket {
+    last_used: u64,
+    bytes_per_texture: u64,
+    pool: PooledTextureBuffer,
+}
+
+#[derive(Debug)]
 pub struct TexturePool {
-    pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
-    globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
+    current_frame: u64,
+    budget_bytes: u64,
+    allocated_bytes_since_pressure_poll: u64,
+    pools: FnvHashMap<TextureKey, TexturePoolBucket>,
+    globals_cache: FnvHashMap<GlobalsKey, (u64, Arc<Globals>)>,
+}
+
+impl Default for TexturePool {
+    fn default() -> Self {
+        Self::with_budget(MIN_DEFAULT_POOL_BUDGET_BYTES)
+    }
 }
 
 impl TexturePool {
     pub fn new() -> Self {
-        Default::default()
+        Self::default()
+    }
+
+    pub fn with_budget(budget_bytes: u64) -> Self {
+        Self {
+            current_frame: 0,
+            budget_bytes,
+            allocated_bytes_since_pressure_poll: 0,
+            pools: FnvHashMap::default(),
+            globals_cache: FnvHashMap::default(),
+        }
+    }
+
+    pub fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    pub fn set_budget_bytes(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+    }
+
+    pub fn pressure_poll_threshold_bytes(&self) -> u64 {
+        self.budget_bytes
+            .clamp(MIN_PRESSURE_POLL_BYTES, MAX_PRESSURE_POLL_BYTES)
+    }
+
+    pub fn allocated_bytes_since_pressure_poll(&self) -> u64 {
+        self.allocated_bytes_since_pressure_poll
+    }
+
+    pub fn should_pressure_poll(&self) -> bool {
+        self.allocated_bytes_since_pressure_poll >= self.pressure_poll_threshold_bytes()
+    }
+
+    pub fn reset_pressure_bytes(&mut self) {
+        self.allocated_bytes_since_pressure_poll = 0;
+    }
+
+    /// Total estimated VRAM bytes currently held idle inside the pool.
+    pub fn total_idle_bytes(&self) -> u64 {
+        self.pools
+            .values()
+            .map(|bucket| {
+                bucket
+                    .bytes_per_texture
+                    .saturating_mul(bucket.pool.idle_count() as u64)
+            })
+            .sum()
+    }
+
+    /// Advances the pool's frame counter, applies tiered idle TTL eviction
+    /// (`>= 8 MiB`: 15 frames, `< 8 MiB`: 120 frames), and enforces the VRAM
+    /// byte budget via LRU eviction of oldest idle pooled textures.
+    pub fn end_frame(&mut self) {
+        self.end_frame_with_ttls(
+            DEFAULT_SMALL_TEXTURE_IDLE_FRAMES,
+            DEFAULT_LARGE_TEXTURE_IDLE_FRAMES,
+        );
+    }
+
+    /// Advances the pool's frame counter with explicit idle-frame caps for
+    /// small (`< 8 MiB`) and large (`>= 8 MiB`) textures, then trims excess
+    /// idle textures LRU-first until within `budget_bytes`.
+    pub fn end_frame_with_ttls(&mut self, small_idle_frames: u64, large_idle_frames: u64) {
+        self.current_frame = self.current_frame.wrapping_add(1);
+        let current_frame = self.current_frame;
+        self.allocated_bytes_since_pressure_poll = 0;
+
+        self.pools.retain(|_, bucket| {
+            let ttl = if bucket.bytes_per_texture >= LARGE_TEXTURE_THRESHOLD_BYTES {
+                large_idle_frames
+            } else {
+                small_idle_frames
+            };
+            current_frame.wrapping_sub(bucket.last_used) <= ttl
+        });
+
+        self.globals_cache.retain(|_, (last_used, _)| {
+            current_frame.wrapping_sub(*last_used) <= small_idle_frames
+        });
+
+        self.evict_over_budget();
+    }
+
+    fn evict_over_budget(&mut self) {
+        let mut total_bytes = self.total_idle_bytes();
+        if total_bytes <= self.budget_bytes {
+            return;
+        }
+
+        let mut candidates: Vec<(u64, TextureKey)> = self
+            .pools
+            .iter()
+            .filter(|(_, bucket)| bucket.pool.idle_count() > 0)
+            .map(|(key, bucket)| (bucket.last_used, *key))
+            .collect();
+        // Evict least-recently-used buckets first (wrapping-safe age descending).
+        let current_frame = self.current_frame;
+        candidates.sort_by(|a, b| {
+            current_frame
+                .wrapping_sub(b.0)
+                .cmp(&current_frame.wrapping_sub(a.0))
+        });
+
+        for (_, key) in candidates {
+            if total_bytes <= self.budget_bytes {
+                break;
+            }
+            if let Some(bucket) = self.pools.get(&key) {
+                while total_bytes > self.budget_bytes && bucket.pool.drop_one_idle() {
+                    total_bytes = total_bytes.saturating_sub(bucket.bytes_per_texture);
+                }
+                if bucket.pool.idle_count() == 0 {
+                    self.pools.remove(&key);
+                }
+            }
+        }
     }
 
     pub fn get_texture(
@@ -33,7 +224,9 @@ impl TexturePool {
             format,
             sample_count,
         };
-        let pool = self.pools.entry(key).or_insert_with(|| {
+        let bytes_per_texture = estimate_texture_bytes(size, format, sample_count);
+        let current_frame = self.current_frame;
+        let bucket = self.pools.entry(key).or_insert_with(|| {
             let label = if cfg!(feature = "render_debug_labels") {
                 use std::sync::atomic::{AtomicU32, Ordering};
                 static ID_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -42,22 +235,33 @@ impl TexturePool {
             } else {
                 None
             };
-            BufferPool::new(Box::new(move |descriptors, _description| {
-                let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
-                    label: label.as_deref(),
-                    size,
-                    mip_level_count: 1,
-                    sample_count,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    view_formats: &[format],
-                    usage,
-                });
-                let view = texture.create_view(&Default::default());
-                (texture, view)
-            }))
+            TexturePoolBucket {
+                last_used: current_frame,
+                bytes_per_texture,
+                pool: BufferPool::new(Box::new(move |descriptors, _description| {
+                    let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
+                        label: label.as_deref(),
+                        size,
+                        mip_level_count: 1,
+                        sample_count,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        view_formats: &[format],
+                        usage,
+                    });
+                    let view = texture.create_view(&Default::default());
+                    (texture, view)
+                })),
+            }
         });
-        pool.take(descriptors, AlwaysCompatible)
+        bucket.last_used = current_frame;
+        let (entry, created_new) = bucket.pool.take_with_created_flag(descriptors, AlwaysCompatible);
+        if created_new {
+            self.allocated_bytes_since_pressure_poll = self
+                .allocated_bytes_since_pressure_poll
+                .saturating_add(bytes_per_texture);
+        }
+        entry
     }
 
     pub fn get_globals(
@@ -66,20 +270,26 @@ impl TexturePool {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Arc<Globals> {
-        self.globals_cache
+        let current_frame = self.current_frame;
+        let (last_used, globals) = self
+            .globals_cache
             .entry(GlobalsKey {
                 viewport_width,
                 viewport_height,
             })
             .or_insert_with(|| {
-                Arc::new(Globals::new(
-                    &descriptors.device,
-                    &descriptors.bind_layouts.globals,
-                    viewport_width,
-                    viewport_height,
-                ))
-            })
-            .clone()
+                (
+                    current_frame,
+                    Arc::new(Globals::new(
+                        &descriptors.device,
+                        &descriptors.bind_layouts.globals,
+                        viewport_width,
+                        viewport_height,
+                    )),
+                )
+            });
+        *last_used = current_frame;
+        globals.clone()
     }
 }
 
@@ -139,11 +349,34 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         }
     }
 
+    pub fn idle_count(&self) -> usize {
+        self.available
+            .lock()
+            .expect("Should not be able to lock recursively")
+            .len()
+    }
+
+    pub fn drop_one_idle(&self) -> bool {
+        self.available
+            .lock()
+            .expect("Should not be able to lock recursively")
+            .pop()
+            .is_some()
+    }
+
     pub fn take(
         &self,
         descriptors: &Descriptors,
         description: Description,
     ) -> PoolEntry<Type, Description> {
+        self.take_with_created_flag(descriptors, description).0
+    }
+
+    pub fn take_with_created_flag(
+        &self,
+        descriptors: &Descriptors,
+        description: Description,
+    ) -> (PoolEntry<Type, Description>, bool) {
         let mut guard = self
             .available
             .lock()
@@ -161,17 +394,21 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             }
         }
 
-        let (item, used_description) = if let Some((_, best)) = best {
-            guard.swap_remove(best)
+        let (item, used_description, created_new) = if let Some((_, best)) = best {
+            let (item, desc) = guard.swap_remove(best);
+            (item, desc, false)
         } else {
             let item = (self.constructor)(descriptors, &description);
-            (item, description)
+            (item, description, true)
         };
-        PoolEntry {
-            item: Some(item),
-            description: used_description,
-            pool: Arc::downgrade(&self.available),
-        }
+        (
+            PoolEntry {
+                item: Some(item),
+                description: used_description,
+                pool: Arc::downgrade(&self.available),
+            },
+            created_new,
+        )
     }
 }
 
@@ -213,5 +450,45 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
 
     fn deref(&self) -> &Self::Target {
         self.item.as_ref().expect("Item should exist until dropped")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_filter_dim_matches_ladder() {
+        assert_eq!(bucket_filter_dim(1, 8192), 64);
+        assert_eq!(bucket_filter_dim(64, 8192), 64);
+        assert_eq!(bucket_filter_dim(65, 8192), 128);
+        assert_eq!(bucket_filter_dim(257, 8192), 384);
+        assert_eq!(bucket_filter_dim(513, 8192), 768);
+        assert_eq!(bucket_filter_dim(1025, 8192), 1536);
+        assert_eq!(bucket_filter_dim(1537, 8192), 2048);
+        assert_eq!(bucket_filter_dim(2049, 8192), 2560);
+        assert_eq!(bucket_filter_dim(2560, 8192), 2560);
+        assert_eq!(bucket_filter_dim(4000, 2048), 2048);
+    }
+
+    #[test]
+    fn estimate_texture_bytes_accounts_for_msaa_and_format() {
+        let extent = wgpu::Extent3d {
+            width: 1024,
+            height: 1024,
+            depth_or_array_layers: 1,
+        };
+        assert_eq!(
+            estimate_texture_bytes(extent, wgpu::TextureFormat::Rgba8Unorm, 1),
+            4 * MIB
+        );
+        assert_eq!(
+            estimate_texture_bytes(extent, wgpu::TextureFormat::Rgba8Unorm, 4),
+            16 * MIB
+        );
+        assert_eq!(
+            estimate_texture_bytes(extent, wgpu::TextureFormat::Rgba32Float, 1),
+            16 * MIB
+        );
     }
 }

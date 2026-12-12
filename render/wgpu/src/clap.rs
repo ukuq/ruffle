@@ -85,3 +85,48 @@ impl From<PowerPreference> for wgpu::PowerPreference {
         }
     }
 }
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub enum GpuMemoryHints {
+    #[default]
+    Performance,
+    #[value(alias = "memory", alias = "memory_usage")]
+    MemoryUsage,
+    #[value(alias = "manual")]
+    Compact,
+}
+
+impl GpuMemoryHints {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GpuMemoryHints::Performance => "performance",
+            GpuMemoryHints::MemoryUsage => "memory",
+            GpuMemoryHints::Compact => "compact",
+        }
+    }
+}
+
+impl FromStr for GpuMemoryHints {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "performance" => Ok(GpuMemoryHints::Performance),
+            "memory" | "memory_usage" | "memoryusage" => Ok(GpuMemoryHints::MemoryUsage),
+            "compact" | "manual" => Ok(GpuMemoryHints::Compact),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<GpuMemoryHints> for wgpu::MemoryHints {
+    fn from(hints: GpuMemoryHints) -> Self {
+        match hints {
+            GpuMemoryHints::Performance => wgpu::MemoryHints::Performance,
+            GpuMemoryHints::MemoryUsage => wgpu::MemoryHints::MemoryUsage,
+            GpuMemoryHints::Compact => wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (8 * 1024 * 1024)..(32 * 1024 * 1024),
+            },
+        }
+    }
+}

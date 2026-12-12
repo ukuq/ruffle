@@ -38,6 +38,7 @@ pub mod backend;
 mod blend;
 mod buffer_builder;
 mod buffer_pool;
+mod command_encoder;
 #[cfg(feature = "clap")]
 pub mod clap;
 pub mod descriptors;
@@ -46,6 +47,7 @@ mod layouts;
 mod mesh;
 mod shaders;
 mod surface;
+pub use surface::set_configured_max_msaa;
 
 impl BitmapHandleImpl for Texture {}
 
@@ -259,7 +261,7 @@ impl QueueSyncHandle {
 #[derive(Debug)]
 pub struct Texture {
     pub(crate) texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    pub(crate) view: wgpu::TextureView,
     repeating_linear: OnceCell<BitmapBinds>,
     repeating_nearest: OnceCell<BitmapBinds>,
     clamped_linear: OnceCell<BitmapBinds>,

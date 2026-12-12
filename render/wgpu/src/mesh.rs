@@ -19,6 +19,11 @@ pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    /// Tight local-space bounding box `[min_x, min_y, max_x, max_y]` computed from tessellated vertices.
+    pub local_bounds: Option<[f32; 4]>,
+    /// True when the mesh's tessellated draws are guaranteed not to overlap each other,
+    /// enabling single-pass direct complex blending without an intermediate render target.
+    pub non_overlapping_fills: bool,
 }
 
 impl ShapeHandleImpl for Mesh {}
