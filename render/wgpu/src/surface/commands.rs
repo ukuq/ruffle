@@ -1,6 +1,6 @@
 use crate::backend::RenderTargetMode;
 use crate::blend::{BlendType, ComplexBlend, TrivialBlend};
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{TexturePool, bucket_filter_dim};
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::pipelines::DirectComplexBlendMode;
 use crate::surface::Surface;
@@ -767,7 +767,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         }
 
         let (render_width, render_height) = match compact_region {
-            Some(region) => (region.width, region.height),
+            Some(region) => (
+                bucket_filter_dim(region.width, self.target.width()),
+                bucket_filter_dim(region.height, self.target.height()),
+            ),
             None => (self.target.width(), self.target.height()),
         };
 
@@ -802,7 +805,11 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 
         match blend_type {
             BlendType::Trivial(blend_mode) => {
-                let mut matrix = Matrix::scale(target.width() as f32, target.height() as f32);
+                let (blit_w, blit_h) = match compact_region {
+                    Some(region) => (region.width, region.height),
+                    None => (target.width(), target.height()),
+                };
+                let mut matrix = Matrix::scale(blit_w as f32, blit_h as f32);
                 if let Some(region) = compact_region {
                     matrix.tx = Twips::from_pixels_i32(region.min_x as i32);
                     matrix.ty = Twips::from_pixels_i32(region.min_y as i32);
@@ -813,6 +820,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     color_transform: Default::default(),
                     perspective_projection: None,
                 };
+                let target_w = target.width();
+                let target_h = target.height();
                 let texture = target.take_color_texture();
                 let bind_group =
                     self.descriptors
@@ -833,10 +842,38 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                             ],
                             label: None,
                         });
+                let sub_quad = if blit_w < target_w || blit_h < target_h {
+                    let u_max = blit_w as f32 / target_w as f32;
+                    let v_max = blit_h as f32 / target_h as f32;
+                    Some([
+                        PosUvVertex {
+                            position: [0.0, 0.0],
+                            uv: [0.0, 0.0, 1.0],
+                        },
+                        PosUvVertex {
+                            position: [1.0, 0.0],
+                            uv: [u_max, 0.0, 1.0],
+                        },
+                        PosUvVertex {
+                            position: [1.0, 1.0],
+                            uv: [u_max, v_max, 1.0],
+                        },
+                        PosUvVertex {
+                            position: [0.0, 1.0],
+                            uv: [0.0, v_max, 1.0],
+                        },
+                    ])
+                } else {
+                    None
+                };
+                let vertices = match &sub_quad {
+                    Some(quad) => DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(quad)),
+                    None => DrawVertices::PosUvQuad,
+                };
                 self.add_to_current(
                     &transform,
                     &mut None,
-                    DrawVertices::PosUvQuad,
+                    vertices,
                     |draw_offsets| DrawCommand::RenderTexture {
                         _texture: Some(texture),
                         binds: bind_group,
@@ -854,11 +891,18 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     _ => unreachable!(),
                 };
                 let needs_stencil = self.mask_state.count > 0;
+                let target_w = target.width() as f32;
+                let target_h = target.height() as f32;
                 let custom_quad = compact_region.map(|region| {
                     region.quad_vertices(
                         self.target.width(),
                         self.target.height(),
-                        [0.0, 0.0, 1.0, 1.0],
+                        [
+                            0.0,
+                            0.0,
+                            region.width as f32 / target_w,
+                            region.height as f32 / target_h,
+                        ],
                     )
                 });
                 self.surface.execute_blend_chunk(

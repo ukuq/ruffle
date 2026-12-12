@@ -533,6 +533,17 @@ pub struct Library<'gc> {
     sweep_state: LibrarySweepState,
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+pub struct LibraryMemoryStats {
+    pub movie_libraries: usize,
+    pub movie_swf_bytes: u64,
+    pub movie_characters: usize,
+    pub live_bitmap_handles: usize,
+    pub live_shape_handles: usize,
+    pub movie_sounds: usize,
+    pub avm2_class_registry: usize,
+}
+
 #[derive(Default)]
 struct LibrarySweepState {
     swf_movie_cursor: usize,
@@ -919,6 +930,47 @@ impl<'gc> Library<'gc> {
 
     pub fn filter_stamp_cache_mut(&mut self) -> &mut FilterStampCache {
         &mut self.filter_stamp_cache
+    }
+
+    pub fn memory_diagnostic_stats(&self) -> LibraryMemoryStats {
+        let mut stats = LibraryMemoryStats {
+            movie_libraries: self.movie_libraries.0.len(),
+            avm2_class_registry: self.avm2_class_registry.class_map.len(),
+            ..Default::default()
+        };
+        for (movie, lib) in &self.movie_libraries.0 {
+            stats.movie_swf_bytes = stats
+                .movie_swf_bytes
+                .saturating_add(movie.data().len() as u64);
+            stats.movie_characters = stats
+                .movie_characters
+                .saturating_add(lib.characters.len());
+            for character in lib.characters.values() {
+                match character {
+                    Character::Bitmap(bitmap) => {
+                        if bitmap.has_cached_handle() {
+                            stats.live_bitmap_handles =
+                                stats.live_bitmap_handles.saturating_add(1);
+                        }
+                    }
+                    Character::Graphic(graphic) => {
+                        stats.live_shape_handles = stats
+                            .live_shape_handles
+                            .saturating_add(graphic.tessellation_cache_len());
+                    }
+                    Character::MorphShape(morph) => {
+                        stats.live_shape_handles = stats
+                            .live_shape_handles
+                            .saturating_add(morph.live_shape_handle_count());
+                    }
+                    Character::Sound(_) => {
+                        stats.movie_sounds = stats.movie_sounds.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stats
     }
 
     /// Evicts cached font resources, idle/evicted filter stamps, and any configured

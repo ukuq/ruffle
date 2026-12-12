@@ -225,6 +225,19 @@ bitflags! {
 #[collect(no_drop)]
 pub struct BitmapData<'gc>(BitmapRawDataWrapper<'gc>);
 
+const EXTERNAL_GC_DEBT_BYTES_PER_UNIT: u64 = 16 * 1024;
+
+#[inline]
+fn record_bitmap_gc_debt(mc: &Mutation<'_>, width: u32, height: u32) {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    let units = bytes / EXTERNAL_GC_DEBT_BYTES_PER_UNIT;
+    if units > 0 {
+        mc.metrics().adjust_debt(units as f64);
+    }
+}
+
 impl<'gc> BitmapData<'gc> {
     pub fn new(
         mc: &Mutation<'gc>,
@@ -235,6 +248,7 @@ impl<'gc> BitmapData<'gc> {
     ) -> Self {
         let data = BitmapRawData::new(width, height, transparency, fill_color);
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+        record_bitmap_gc_debt(mc, width, height);
 
         Self(data)
     }
@@ -248,6 +262,7 @@ impl<'gc> BitmapData<'gc> {
     ) -> Self {
         let data = BitmapRawData::new_with_pixels(width, height, transparency, pixels);
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+        record_bitmap_gc_debt(mc, width, height);
 
         Self(data)
     }

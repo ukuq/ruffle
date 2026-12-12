@@ -223,6 +223,11 @@ pub struct Filters {
     last_viewport_height: AtomicU32,
 }
 
+pub struct FilterOutput {
+    pub target: CommandTarget,
+    pub logical_size: (u32, u32),
+}
+
 impl Filters {
     pub fn new(device: &wgpu::Device) -> Self {
         let env_scale = resolve_env_soft_filter_scale_percent();
@@ -319,7 +324,8 @@ impl Filters {
         staging_belt: &mut StagingBelt,
         source: FilterSource,
         filter: Filter,
-    ) -> CommandTarget {
+    ) -> FilterOutput {
+        let logical_size = source.size;
         let target = match filter {
             Filter::ColorMatrixFilter(filter) => Some(descriptors.filters.color_matrix.apply(
                 descriptors,
@@ -329,14 +335,19 @@ impl Filters {
                 &source,
                 &filter,
             )),
-            Filter::BlurFilter(filter) => descriptors.filters.blur.apply(
-                descriptors,
-                texture_pool,
-                draw_encoder,
-                staging_belt,
-                &source,
-                &filter,
-            ),
+            Filter::BlurFilter(filter) => descriptors
+                .filters
+                .blur
+                .apply_bucketed(
+                    descriptors,
+                    texture_pool,
+                    draw_encoder,
+                    staging_belt,
+                    &source,
+                    &filter,
+                    1.0,
+                )
+                .map(|res| res.target),
             Filter::ShaderFilter(shader) => Some(descriptors.filters.shader.apply(
                 descriptors,
                 texture_pool,
@@ -424,7 +435,10 @@ impl Filters {
         // a clear (in case no other draw commands were issued, we still need
         // the background clear color applied)
         target.ensure_cleared(draw_encoder);
-        target
+        FilterOutput {
+            target,
+            logical_size,
+        }
     }
 }
 

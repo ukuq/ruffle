@@ -55,6 +55,7 @@ thiserror.workspace = true
 async-channel.workspace = true
 unicode-bidi = "0.3.18"
 memmap2.workspace = true
+mimalloc = "0.1"
 walkdir.workspace = true
 async-task = "4.7.1"
 

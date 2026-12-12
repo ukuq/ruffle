@@ -178,6 +178,10 @@ impl<'gc> Graphic<'gc> {
         self.0.shared.get().scaled_handle.borrow_mut().clear()
     }
 
+    pub fn tessellation_cache_len(self) -> usize {
+        self.0.shared.get().scaled_handle.borrow().len()
+    }
+
     /// Drops cached tessellated GPU shape handles if idle for at least `idle_ms`.
     pub fn evict_tessellation_if_idle(self, now_ms: u64, idle_ms: u64) -> usize {
         let shared = self.0.shared.get();

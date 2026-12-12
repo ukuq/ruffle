@@ -3,6 +3,7 @@ use crate::globals::Globals;
 use fnv::FnvHashMap;
 use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 type PoolInner<T> = Mutex<Vec<T>>;
@@ -10,16 +11,23 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> 
 type PooledTextureBuffer = BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>;
 
 const MIB: u64 = 1024 * 1024;
-const MIN_DEFAULT_POOL_BUDGET_BYTES: u64 = 256 * MIB;
-const MAX_DEFAULT_POOL_BUDGET_BYTES: u64 = 512 * MIB;
-const MIN_PRESSURE_POLL_BYTES: u64 = 128 * MIB;
-const MAX_PRESSURE_POLL_BYTES: u64 = 512 * MIB;
+const MIN_DEFAULT_POOL_BUDGET_BYTES: u64 = 64 * MIB;
+const MAX_DEFAULT_POOL_BUDGET_BYTES: u64 = 256 * MIB;
+const MIN_OFFSCREEN_POOL_BUDGET_BYTES: u64 = 48 * MIB;
+const MAX_OFFSCREEN_POOL_BUDGET_BYTES: u64 = 128 * MIB;
+const MIN_EMPTY_POOL_BUDGET_BYTES: u64 = 48 * MIB;
+const MAX_EMPTY_POOL_BUDGET_BYTES: u64 = 96 * MIB;
+const MIN_PRESSURE_POLL_BYTES: u64 = 64 * MIB;
+const MAX_PRESSURE_POLL_BYTES: u64 = 256 * MIB;
 
 /// Threshold separating large scratch textures (e.g. full-screen MSAA targets)
 /// from small/medium bucketed scratch textures.
 const LARGE_TEXTURE_THRESHOLD_BYTES: u64 = 8 * MIB;
-/// Idle frame TTL for textures >= 8 MiB.
+/// Idle frame TTL for scratch textures >= 8 MiB.
 pub const DEFAULT_LARGE_TEXTURE_IDLE_FRAMES: u64 = 15;
+/// Idle frame TTL for pooled `BitmapCache` (`empty_texture_pool`) textures >= 8 MiB
+/// so active battle/effect stamps aren't destroyed every 0.75s and reallocated.
+pub const DEFAULT_EMPTY_LARGE_TEXTURE_IDLE_FRAMES: u64 = 120;
 /// Idle frame TTL for textures < 8 MiB.
 pub const DEFAULT_SMALL_TEXTURE_IDLE_FRAMES: u64 = 120;
 
@@ -49,8 +57,38 @@ pub fn default_texture_pool_budget(width: u32, height: u32) -> u64 {
     }
     u64::from(width)
         .saturating_mul(u64::from(height))
-        .saturating_mul(48)
+        .saturating_mul(24)
         .clamp(MIN_DEFAULT_POOL_BUDGET_BYTES, MAX_DEFAULT_POOL_BUDGET_BYTES)
+}
+
+/// Computes the default VRAM byte budget for `offscreen_texture_pool`.
+pub fn default_offscreen_pool_budget(width: u32, height: u32) -> u64 {
+    if let Ok(raw) = std::env::var("RUFFLE_GPU_TEXTURE_POOL_BUDGET_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+    {
+        return mb.saturating_mul(MIB);
+    }
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(24)
+        .clamp(
+            MIN_OFFSCREEN_POOL_BUDGET_BYTES,
+            MAX_OFFSCREEN_POOL_BUDGET_BYTES,
+        )
+}
+
+/// Computes the default VRAM byte budget for recycled `create_empty_texture`
+/// (`BitmapCache`) textures, optionally overridden by `RUFFLE_GPU_EMPTY_TEXTURE_POOL_BUDGET_MB`.
+pub fn default_empty_texture_pool_budget(width: u32, height: u32) -> u64 {
+    if let Ok(raw) = std::env::var("RUFFLE_GPU_EMPTY_TEXTURE_POOL_BUDGET_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+    {
+        return mb.saturating_mul(MIB);
+    }
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(16)
+        .clamp(MIN_EMPTY_POOL_BUDGET_BYTES, MAX_EMPTY_POOL_BUDGET_BYTES)
 }
 
 /// Estimates the GPU memory footprint of a 2D texture in bytes.
@@ -77,6 +115,7 @@ struct TexturePoolBucket {
 #[derive(Debug)]
 pub struct TexturePool {
     current_frame: u64,
+    frame_clock: Arc<AtomicU64>,
     budget_bytes: u64,
     allocated_bytes_since_pressure_poll: u64,
     pools: FnvHashMap<TextureKey, TexturePoolBucket>,
@@ -97,6 +136,7 @@ impl TexturePool {
     pub fn with_budget(budget_bytes: u64) -> Self {
         Self {
             current_frame: 0,
+            frame_clock: Arc::new(AtomicU64::new(0)),
             budget_bytes,
             allocated_bytes_since_pressure_poll: 0,
             pools: FnvHashMap::default(),
@@ -141,6 +181,15 @@ impl TexturePool {
             .sum()
     }
 
+    /// Returns `(bucket_count, total_idle_texture_count)` currently held in the pool.
+    pub fn idle_counts(&self) -> (usize, usize) {
+        let mut textures = 0usize;
+        for bucket in self.pools.values() {
+            textures = textures.saturating_add(bucket.pool.idle_count());
+        }
+        (self.pools.len(), textures)
+    }
+
     /// Advances the pool's frame counter, applies tiered idle TTL eviction
     /// (`>= 8 MiB`: 15 frames, `< 8 MiB`: 120 frames), and enforces the VRAM
     /// byte budget via LRU eviction of oldest idle pooled textures.
@@ -152,11 +201,13 @@ impl TexturePool {
     }
 
     /// Advances the pool's frame counter with explicit idle-frame caps for
-    /// small (`< 8 MiB`) and large (`>= 8 MiB`) textures, then trims excess
-    /// idle textures LRU-first until within `budget_bytes`.
+    /// small (`< 8 MiB`) and large (`>= 8 MiB`) textures, expiring excess idle
+    /// textures per entry even in active buckets, then trims any remaining
+    /// excess idle textures LRU-first until within `budget_bytes`.
     pub fn end_frame_with_ttls(&mut self, small_idle_frames: u64, large_idle_frames: u64) {
         self.current_frame = self.current_frame.wrapping_add(1);
         let current_frame = self.current_frame;
+        self.frame_clock.store(current_frame, Ordering::Relaxed);
         self.allocated_bytes_since_pressure_poll = 0;
 
         self.pools.retain(|_, bucket| {
@@ -165,7 +216,8 @@ impl TexturePool {
             } else {
                 small_idle_frames
             };
-            current_frame.wrapping_sub(bucket.last_used) <= ttl
+            bucket.pool.evict_idle_older_than(current_frame, ttl);
+            bucket.pool.idle_count() > 0 || current_frame.wrapping_sub(bucket.last_used) <= ttl
         });
 
         self.globals_cache.retain(|_, (last_used, _)| {
@@ -218,6 +270,21 @@ impl TexturePool {
         format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible> {
+        self.get_texture_with_created_flag(descriptors, size, usage, format, sample_count)
+            .0
+    }
+
+    pub fn get_texture_with_created_flag(
+        &mut self,
+        descriptors: &Descriptors,
+        size: wgpu::Extent3d,
+        usage: wgpu::TextureUsages,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> (
+        PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
+        bool,
+    ) {
         let key = TextureKey {
             size,
             usage,
@@ -226,9 +293,10 @@ impl TexturePool {
         };
         let bytes_per_texture = estimate_texture_bytes(size, format, sample_count);
         let current_frame = self.current_frame;
+        let frame_clock = self.frame_clock.clone();
         let bucket = self.pools.entry(key).or_insert_with(|| {
             let label = if cfg!(feature = "render_debug_labels") {
-                use std::sync::atomic::{AtomicU32, Ordering};
+                use std::sync::atomic::AtomicU32;
                 static ID_COUNT: AtomicU32 = AtomicU32::new(0);
                 let id = ID_COUNT.fetch_add(1, Ordering::Relaxed);
                 create_debug_label!("Pooled texture {}", id)
@@ -238,20 +306,23 @@ impl TexturePool {
             TexturePoolBucket {
                 last_used: current_frame,
                 bytes_per_texture,
-                pool: BufferPool::new(Box::new(move |descriptors, _description| {
-                    let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
-                        label: label.as_deref(),
-                        size,
-                        mip_level_count: 1,
-                        sample_count,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        view_formats: &[format],
-                        usage,
-                    });
-                    let view = texture.create_view(&Default::default());
-                    (texture, view)
-                })),
+                pool: BufferPool::new_with_clock(
+                    frame_clock,
+                    Box::new(move |descriptors, _description| {
+                        let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
+                            label: label.as_deref(),
+                            size,
+                            mip_level_count: 1,
+                            sample_count,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            view_formats: &[format],
+                            usage,
+                        });
+                        let view = texture.create_view(&Default::default());
+                        (texture, view)
+                    }),
+                ),
             }
         });
         bucket.last_used = current_frame;
@@ -261,7 +332,7 @@ impl TexturePool {
                 .allocated_bytes_since_pressure_poll
                 .saturating_add(bytes_per_texture);
         }
-        entry
+        (entry, created_new)
     }
 
     pub fn get_globals(
@@ -331,7 +402,8 @@ impl BufferDescription for AlwaysCompatible {
 }
 
 pub struct BufferPool<Type, Description: BufferDescription> {
-    available: Arc<PoolInner<(Type, Description)>>,
+    available: Arc<PoolInner<(Type, Description, u64)>>,
+    clock: Arc<AtomicU64>,
     constructor: Constructor<Type, Description>,
 }
 
@@ -343,8 +415,16 @@ impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Descriptio
 
 impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
     pub fn new(constructor: Constructor<Type, Description>) -> Self {
+        Self::new_with_clock(Arc::new(AtomicU64::new(0)), constructor)
+    }
+
+    pub fn new_with_clock(
+        clock: Arc<AtomicU64>,
+        constructor: Constructor<Type, Description>,
+    ) -> Self {
         Self {
             available: Arc::new(Mutex::new(vec![])),
+            clock,
             constructor,
         }
     }
@@ -356,12 +436,41 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             .len()
     }
 
-    pub fn drop_one_idle(&self) -> bool {
-        self.available
+    pub fn sum_idle_with(&self, f: impl Fn(&Type) -> u64) -> (usize, u64) {
+        let guard = self
+            .available
             .lock()
-            .expect("Should not be able to lock recursively")
-            .pop()
-            .is_some()
+            .expect("Should not be able to lock recursively");
+        let total = guard
+            .iter()
+            .fold(0u64, |acc, (item, _, _)| acc.saturating_add(f(item)));
+        (guard.len(), total)
+    }
+
+    pub fn evict_idle_older_than(&self, current_frame: u64, max_idle_frames: u64) -> usize {
+        let mut guard = self
+            .available
+            .lock()
+            .expect("Should not be able to lock recursively");
+        let before = guard.len();
+        guard.retain(|(_, _, returned_frame)| {
+            current_frame.wrapping_sub(*returned_frame) <= max_idle_frames
+        });
+        before - guard.len()
+    }
+
+    pub fn drop_one_idle(&self) -> bool {
+        let mut guard = self
+            .available
+            .lock()
+            .expect("Should not be able to lock recursively");
+        if guard.is_empty() {
+            false
+        } else {
+            // Drop oldest idle item first so recently reused entries stay warm.
+            guard.remove(0);
+            true
+        }
     }
 
     pub fn take(
@@ -382,7 +491,9 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             .lock()
             .expect("Should not be able to lock recursively");
         let mut best: Option<(Description::Cost, usize)> = None;
-        for i in 0..guard.len() {
+        // Scan LIFO so equal-cost items reuse the most recently returned entry,
+        // allowing older excess items from past bursts to age out via idle TTL.
+        for i in (0..guard.len()).rev() {
             if let Some(cost) = description.cost_to_use(&guard[i].1) {
                 if let Some(best) = &mut best {
                     if best.0 > cost {
@@ -395,7 +506,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         }
 
         let (item, used_description, created_new) = if let Some((_, best)) = best {
-            let (item, desc) = guard.swap_remove(best);
+            let (item, desc, _) = guard.remove(best);
             (item, desc, false)
         } else {
             let item = (self.constructor)(descriptors, &description);
@@ -406,6 +517,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
                 item: Some(item),
                 description: used_description,
                 pool: Arc::downgrade(&self.available),
+                clock: Arc::downgrade(&self.clock),
             },
             created_new,
         )
@@ -415,7 +527,8 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
 pub struct PoolEntry<Type, Description: BufferDescription> {
     item: Option<Type>,
     description: Description,
-    pool: Weak<PoolInner<(Type, Description)>>,
+    pool: Weak<PoolInner<(Type, Description, u64)>>,
+    clock: Weak<AtomicU64>,
 }
 
 impl<Type: PartialEq, Description: BufferDescription> PartialEq for PoolEntry<Type, Description> {
@@ -438,9 +551,14 @@ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description>
         if let Some(item) = self.item.take()
             && let Some(pool) = self.pool.upgrade()
         {
+            let frame = self
+                .clock
+                .upgrade()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(0);
             pool.lock()
                 .expect("Should not be able to lock recursively")
-                .push((item, self.description.clone()))
+                .push((item, self.description.clone(), frame))
         }
     }
 }
@@ -490,5 +608,30 @@ mod tests {
             estimate_texture_bytes(extent, wgpu::TextureFormat::Rgba32Float, 1),
             16 * MIB
         );
+    }
+
+    #[test]
+    fn buffer_pool_lifo_reuse_and_per_entry_idle_ttl() {
+        let clock = Arc::new(AtomicU64::new(0));
+        let pool: BufferPool<u32, AlwaysCompatible> =
+            BufferPool::new_with_clock(clock.clone(), Box::new(|_, _| unreachable!()));
+
+        // Seed 3 returned items at frames 0, 50, and 100.
+        {
+            let mut guard = pool.available.lock().unwrap();
+            guard.push((1, AlwaysCompatible, 0));
+            guard.push((2, AlwaysCompatible, 50));
+            guard.push((3, AlwaysCompatible, 100));
+        }
+
+        // At frame 110 with TTL=60: item 1 (age 110) expires, items 2 (age 60) and 3 (age 10) stay.
+        assert_eq!(pool.evict_idle_older_than(110, 60), 1);
+        assert_eq!(pool.idle_count(), 2);
+
+        // drop_one_idle drops the oldest remaining item (item 2), leaving newest (item 3).
+        assert!(pool.drop_one_idle());
+        assert_eq!(pool.idle_count(), 1);
+        let guard = pool.available.lock().unwrap();
+        assert_eq!(guard[0].0, 3);
     }
 }

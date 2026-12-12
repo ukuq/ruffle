@@ -88,10 +88,10 @@ impl From<PowerPreference> for wgpu::PowerPreference {
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum GpuMemoryHints {
-    #[default]
     Performance,
     #[value(alias = "memory", alias = "memory_usage")]
     MemoryUsage,
+    #[default]
     #[value(alias = "manual")]
     Compact,
 }
@@ -125,7 +125,7 @@ impl From<GpuMemoryHints> for wgpu::MemoryHints {
             GpuMemoryHints::Performance => wgpu::MemoryHints::Performance,
             GpuMemoryHints::MemoryUsage => wgpu::MemoryHints::MemoryUsage,
             GpuMemoryHints::Compact => wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: (8 * 1024 * 1024)..(32 * 1024 * 1024),
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
             },
         }
     }

@@ -4,6 +4,13 @@ use web_time::Instant;
 /// Maximum configurable idle timeout for SWF / shape / glyph caches (24 hours).
 pub const MAX_CACHE_IDLE_SECONDS: u64 = 86_400;
 
+/// Default idle timeouts (seconds) used when the corresponding `RUFFLE_*_CACHE_IDLE_SECONDS`
+/// env var is unset. Set any env var to `0` to disable idle expiry for that cache.
+pub const DEFAULT_SWF_CACHE_IDLE_SECONDS: u64 = 180;
+pub const DEFAULT_SHAPE_CACHE_IDLE_SECONDS: u64 = 0;
+pub const DEFAULT_SWF_GLYPH_CACHE_IDLE_SECONDS: u64 = 180;
+pub const DEFAULT_FONT_FACE_CACHE_IDLE_SECONDS: u64 = 180;
+
 /// Per-frame bounded sweep limits for glyph caches (matching bounded embedded-SWF
 /// and FontFace batches so idle expiry never causes a single-frame stall).
 pub const MAX_GLYPH_SWEEP_FONTS_PER_FRAME: usize = 64;
@@ -47,24 +54,29 @@ pub struct CachePolicy {
 }
 
 impl CachePolicy {
-    /// Parses all four `RUFFLE_*_CACHE_IDLE_SECONDS` environment variables and logs
+    /// Parses all four `RUFFLE_*_CACHE_IDLE_SECONDS` environment variables (defaulting
+    /// SWF / glyph caches to 180s when unset; explicit `0` disables expiry) and logs
     /// active policies when any are configured.
     pub fn from_env() -> Self {
         let swf_cache_idle_seconds = parse_idle_seconds_env(
             "RUFFLE_SWF_CACHE_IDLE_SECONDS",
-            "Invalid SWF cache idle limit; leaving expiry disabled",
+            DEFAULT_SWF_CACHE_IDLE_SECONDS,
+            "Invalid SWF cache idle limit; using default",
         );
         let shape_cache_idle_seconds = parse_idle_seconds_env(
             "RUFFLE_SHAPE_CACHE_IDLE_SECONDS",
+            DEFAULT_SHAPE_CACHE_IDLE_SECONDS,
             "Invalid shape cache idle limit; leaving expiry disabled",
         );
         let swf_glyph_cache_idle_seconds = parse_idle_seconds_env(
             "RUFFLE_SWF_GLYPH_CACHE_IDLE_SECONDS",
-            "Invalid SWF glyph cache idle limit; leaving expiry disabled",
+            DEFAULT_SWF_GLYPH_CACHE_IDLE_SECONDS,
+            "Invalid SWF glyph cache idle limit; using default",
         );
         let font_face_cache_idle_seconds = parse_idle_seconds_env(
             "RUFFLE_FONT_FACE_CACHE_IDLE_SECONDS",
-            "Invalid FontFace cache idle limit; leaving expiry disabled",
+            DEFAULT_FONT_FACE_CACHE_IDLE_SECONDS,
+            "Invalid FontFace cache idle limit; using default",
         );
 
         let policy = Self {
@@ -151,15 +163,15 @@ pub fn parse_idle_seconds_str(raw: &str) -> Option<u64> {
     (parsed <= MAX_CACHE_IDLE_SECONDS).then_some(parsed)
 }
 
-fn parse_idle_seconds_env(var_name: &str, invalid_msg: &str) -> u64 {
+fn parse_idle_seconds_env(var_name: &str, default_seconds: u64, invalid_msg: &str) -> u64 {
     let Ok(raw) = std::env::var(var_name) else {
-        return 0;
+        return default_seconds;
     };
     match parse_idle_seconds_str(&raw) {
         Some(seconds) => seconds,
         None => {
             tracing::warn!(variable = var_name, value = raw, "{invalid_msg}");
-            0
+            default_seconds
         }
     }
 }

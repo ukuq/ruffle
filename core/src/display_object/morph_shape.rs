@@ -73,6 +73,17 @@ impl<'gc> MorphShape<'gc> {
         evicted
     }
 
+    pub fn live_shape_handle_count(self) -> usize {
+        self.0
+            .shared
+            .get()
+            .frames
+            .borrow()
+            .values()
+            .filter(|f| f.shape_handle.is_some())
+            .count()
+    }
+
     /// Drops cached GPU `ShapeHandle`s if this morph shape has been idle for `idle_ms`.
     pub fn evict_shape_handles_if_idle(self, now_ms: u64, idle_ms: u64) -> usize {
         let shared = self.0.shared.get();

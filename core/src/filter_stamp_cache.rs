@@ -10,12 +10,18 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use swf::{BlendMode, Color, ColorTransform};
 
 const MIB: u64 = 1024 * 1024;
-const DEFAULT_MAX_BYTES: u64 = 64 * MIB;
-const MIN_ADAPTIVE_MAX_BYTES: u64 = 64 * MIB;
-const MAX_ADAPTIVE_MAX_BYTES: u64 = 192 * MIB;
-const ADAPTIVE_BYTES_PER_VIEWPORT_PIXEL: u64 = 16;
-const MAX_SINGLE_STAMP_BYTES: u64 = 16 * MIB;
+const DEFAULT_MAX_BYTES: u64 = 32 * MIB;
+const MIN_ADAPTIVE_MAX_BYTES: u64 = 32 * MIB;
+const MAX_ADAPTIVE_MAX_BYTES: u64 = 128 * MIB;
+const ADAPTIVE_BYTES_PER_VIEWPORT_PIXEL: u64 = 12;
+const MAX_SINGLE_STAMP_BYTES_HD: u64 = 2 * MIB;
+const MAX_SINGLE_STAMP_BYTES_4K: u64 = 4 * MIB;
 const MAX_IDLE_FRAMES: u64 = 180;
+/// Entries used within this many frames are considered part of the active hot
+/// working set and will not be evicted to admit new candidates, preventing
+/// cache thrashing and repeated GPU texture reallocation on animated objects.
+const HOT_PROTECTION_FRAMES: u64 = 30;
+const PROMOTION_HITS: u8 = 3;
 const MAX_CANDIDATES: usize = 4096;
 const MAX_HASH_DEPTH: usize = 16;
 const MAX_HASH_COMMANDS: usize = 512;
@@ -500,7 +506,7 @@ pub struct FilterStampCache {
     max_bytes: u64,
     budget_pinned: bool,
     total_bytes: u64,
-    candidates: FnvHashMap<FilterStampKey, u64>,
+    candidates: FnvHashMap<FilterStampKey, (u64, u8)>,
     entries: FnvHashMap<FilterStampKey, StampEntry>,
     hits: u64,
     misses: u64,
@@ -558,7 +564,12 @@ impl FilterStampCache {
 
     #[inline]
     fn max_single_stamp_bytes(&self) -> u64 {
-        MAX_SINGLE_STAMP_BYTES.min(self.max_bytes)
+        let cap = if self.max_bytes >= 64 * MIB {
+            MAX_SINGLE_STAMP_BYTES_4K
+        } else {
+            MAX_SINGLE_STAMP_BYTES_HD
+        };
+        cap.min(self.max_bytes)
     }
 
     #[inline]
@@ -566,6 +577,25 @@ impl FilterStampCache {
         u64::from(width)
             .saturating_mul(u64::from(height))
             .saturating_mul(4)
+    }
+
+    /// Returns `true` if a new stamp of `bytes` fits within `max_bytes` either
+    /// directly or by evicting only cold entries (`age > HOT_PROTECTION_FRAMES`).
+    fn can_admit(&self, bytes: u64) -> bool {
+        if self.total_bytes.saturating_add(bytes) <= self.max_bytes {
+            return true;
+        }
+        let current_frame = self.current_frame;
+        let evictable_cold: u64 = self
+            .entries
+            .values()
+            .filter(|e| current_frame.wrapping_sub(e.last_used_frame) > HOT_PROTECTION_FRAMES)
+            .map(|e| e.bytes)
+            .sum();
+        self.total_bytes
+            .saturating_sub(evictable_cold)
+            .saturating_add(bytes)
+            <= self.max_bytes
     }
 
     pub fn lookup(&mut self, key: FilterStampKey) -> StampLookup {
@@ -590,22 +620,42 @@ impl FilterStampCache {
 
         self.misses = self.misses.saturating_add(1);
 
-        if let Some(first_seen) = self.candidates.remove(&key)
-            && self.current_frame.wrapping_sub(first_seen) <= MAX_IDLE_FRAMES
-        {
-            return StampLookup::Promote;
+        let mut ready_to_promote = false;
+        let mut stale_candidate = false;
+        if let Some((first_seen, hits)) = self.candidates.get_mut(&key) {
+            if self.current_frame.wrapping_sub(*first_seen) <= MAX_IDLE_FRAMES {
+                *hits = hits.saturating_add(1).min(PROMOTION_HITS);
+                *first_seen = self.current_frame;
+                if *hits >= PROMOTION_HITS {
+                    ready_to_promote = true;
+                } else {
+                    return StampLookup::Miss;
+                }
+            } else {
+                stale_candidate = true;
+            }
+        }
+        if ready_to_promote {
+            if self.can_admit(estimated_bytes) {
+                self.candidates.remove(&key);
+                return StampLookup::Promote;
+            }
+            return StampLookup::Miss;
+        }
+        if stale_candidate {
+            self.candidates.remove(&key);
         }
 
         if self.candidates.len() >= MAX_CANDIDATES {
             let current_frame = self.current_frame;
-            self.candidates.retain(|_, seen_frame| {
+            self.candidates.retain(|_, (seen_frame, _)| {
                 current_frame.wrapping_sub(*seen_frame) <= MAX_IDLE_FRAMES / 2
             });
             if self.candidates.len() >= MAX_CANDIDATES {
                 let mut order: Vec<(u64, FilterStampKey)> = self
                     .candidates
                     .iter()
-                    .map(|(k, seen)| (*seen, *k))
+                    .map(|(k, (seen, _))| (*seen, *k))
                     .collect();
                 order.sort_by(|a, b| {
                     current_frame
@@ -618,7 +668,7 @@ impl FilterStampCache {
                 }
             }
         }
-        self.candidates.insert(key, self.current_frame);
+        self.candidates.insert(key, (self.current_frame, 1));
         StampLookup::Miss
     }
 
@@ -628,6 +678,9 @@ impl FilterStampCache {
         }
         let bytes = Self::estimated_stamp_bytes(bitmap.width, bitmap.height);
         if bytes == 0 || bytes > self.max_single_stamp_bytes() {
+            return;
+        }
+        if !self.entries.contains_key(&key) && !self.can_admit(bytes) {
             return;
         }
 
@@ -655,7 +708,7 @@ impl FilterStampCache {
         let current_frame = self.current_frame;
 
         self.candidates
-            .retain(|_, seen_frame| current_frame.wrapping_sub(*seen_frame) <= MAX_IDLE_FRAMES);
+            .retain(|_, (seen_frame, _)| current_frame.wrapping_sub(*seen_frame) <= MAX_IDLE_FRAMES);
 
         let mut reclaimed = 0u64;
         self.entries.retain(|_, entry| {
@@ -730,15 +783,16 @@ mod tests {
     }
 
     #[test]
-    fn two_hit_promotion_and_hit() {
+    fn three_hit_promotion_and_hit() {
         let mut cache = FilterStampCache::new();
         let (cl, filters) = sample_commands_and_filters();
         let (key, deps) = build_filter_stamp_key(64, 64, Color::TRANSPARENT, &cl, &filters)
             .expect("key should build");
 
-        // 1st lookup: Miss (enters candidates)
+        // 1st & 2nd lookup: Miss (tracks candidate count)
         assert!(matches!(cache.lookup(key), StampLookup::Miss));
-        // 2nd lookup: Promote
+        assert!(matches!(cache.lookup(key), StampLookup::Miss));
+        // 3rd lookup: Promote
         assert!(matches!(cache.lookup(key), StampLookup::Promote));
 
         let info = BitmapInfo {
@@ -748,7 +802,7 @@ mod tests {
         };
         cache.insert(key, info.clone(), deps);
 
-        // 3rd lookup: Hit!
+        // 4th lookup: Hit!
         match cache.lookup(key) {
             StampLookup::Hit(hit) => assert_eq!(hit.handle, info.handle),
             _ => panic!("expected cache hit"),
@@ -800,27 +854,60 @@ mod tests {
         cache.budget_pinned = false;
 
         cache.update_budget_for_viewport(1920, 1080);
-        assert_eq!(cache.max_bytes(), 64 * MIB);
+        assert_eq!(cache.max_bytes(), 32 * MIB);
 
         cache.update_budget_for_viewport(3840, 2160);
-        assert_eq!(cache.max_bytes(), 3840 * 2160 * 16);
+        assert_eq!(cache.max_bytes(), 3840 * 2160 * 12);
 
         cache.update_budget_for_viewport(7680, 4320);
-        assert_eq!(cache.max_bytes(), 192 * MIB);
+        assert_eq!(cache.max_bytes(), 128 * MIB);
 
-        // Single stamp larger than 16 MiB (e.g. 2560x2560x4 = 25 MiB) must not be promoted/cached.
+        // Single stamp larger than 4 MiB (e.g. 2048x2048x4 = 16 MiB) must not be promoted/cached.
         let (cl, filters) = sample_commands_and_filters();
         let (big_key, big_deps) =
-            build_filter_stamp_key(2560, 2560, Color::TRANSPARENT, &cl, &filters).unwrap();
+            build_filter_stamp_key(2048, 2048, Color::TRANSPARENT, &cl, &filters).unwrap();
+        assert!(matches!(cache.lookup(big_key), StampLookup::Miss));
         assert!(matches!(cache.lookup(big_key), StampLookup::Miss));
         assert!(matches!(cache.lookup(big_key), StampLookup::Miss));
         let big_info = BitmapInfo {
             handle: BitmapHandle(Arc::new(DummyBitmap)),
-            width: 2560,
-            height: 2560,
+            width: 2048,
+            height: 2048,
         };
         cache.insert(big_key, big_info, big_deps);
         assert_eq!(cache.stats().0, 0);
         assert_eq!(cache.stats().1, 0);
+    }
+
+    #[test]
+    fn hot_set_thrash_protection_preserves_active_entries() {
+        let mut cache = FilterStampCache::new();
+        cache.max_bytes = 64 * 64 * 4; // Exactly 1 stamp of 64x64
+
+        let (cl1, filters) = sample_commands_and_filters();
+        let (k1, d1) = build_filter_stamp_key(64, 64, Color::TRANSPARENT, &cl1, &filters).unwrap();
+        let info1 = BitmapInfo {
+            handle: BitmapHandle(Arc::new(DummyBitmap)),
+            width: 64,
+            height: 64,
+        };
+        cache.insert(k1, info1.clone(), d1);
+        assert_eq!(cache.stats().0, 1);
+
+        let mut cl2 = CommandList::new();
+        cl2.draw_rect(Color::BLACK, Matrix::scale(64.0, 64.0));
+        let (k2, _) = build_filter_stamp_key(64, 64, Color::TRANSPARENT, &cl2, &filters).unwrap();
+
+        // While k1 is hot (age <= 30), k2 must NOT promote and evict k1.
+        assert!(matches!(cache.lookup(k2), StampLookup::Miss));
+        assert!(matches!(cache.lookup(k2), StampLookup::Miss));
+        assert!(matches!(cache.lookup(k2), StampLookup::Miss));
+        assert!(matches!(cache.lookup(k1), StampLookup::Hit(_)));
+
+        // After > 30 frames without using k1, k1 becomes cold and k2 can promote.
+        for _ in 0..(HOT_PROTECTION_FRAMES + 1) {
+            cache.end_frame();
+        }
+        assert!(matches!(cache.lookup(k2), StampLookup::Promote));
     }
 }

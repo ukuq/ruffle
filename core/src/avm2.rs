@@ -94,7 +94,7 @@ pub use crate::avm2::qname::QName;
 pub use crate::avm2::value::Value;
 
 use self::api_version::ApiVersion;
-use self::object::WeakObject;
+use self::object::{DictionaryObject, DictionaryObjectWeak, WeakObject};
 use self::scope::Scope;
 
 const BROADCAST_WHITELIST: [&[u8]; 4] =
@@ -174,6 +174,11 @@ pub struct Avm2<'gc> {
     /// currently present on the display list. This list keeps track of that.
     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
 
+    /// Weak references to all `Dictionary(true)` instances so dead weak keys
+    /// can be swept promptly after GC cycles, freeing their weak allocation
+    /// headers and associated values.
+    weak_dictionaries: Vec<DictionaryObjectWeak<'gc>>,
+
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
 
@@ -230,6 +235,7 @@ impl<'gc> Avm2<'gc> {
             native_custom_constructor_table: Default::default(),
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
+            weak_dictionaries: Vec::new(),
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
@@ -293,6 +299,24 @@ impl<'gc> Avm2<'gc> {
 
     pub fn get_alias_by_class(&self, cls: Class<'gc>) -> Option<AvmString<'gc>> {
         self.class_to_alias_map.get(&cls).copied()
+    }
+
+    pub fn register_weak_dictionary(&mut self, dict: DictionaryObject<'gc>) {
+        self.weak_dictionaries
+            .push(DictionaryObjectWeak(Gc::downgrade(dict.0)));
+    }
+
+    /// Drops dead weak-dictionary references and prunes collected object keys
+    /// from every live `Dictionary(true)` instance.
+    pub fn prune_weak_dictionaries(&mut self, mc: &Mutation<'gc>) {
+        self.weak_dictionaries.retain(|weak| {
+            if let Some(data) = weak.0.upgrade(mc) {
+                DictionaryObject(data).prune_dead_weak_keys(mc);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Run a script's initializer method.

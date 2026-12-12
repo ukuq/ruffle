@@ -1,5 +1,5 @@
 use crate::backend::RenderTargetMode;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{TexturePool, bucket_filter_dim};
 use crate::descriptors::Descriptors;
 use crate::filters::blur::{BlurFilter, BlurredSubregion};
 use crate::filters::{
@@ -250,12 +250,15 @@ impl GlowFilter {
                 )
             };
 
+        let max_dim = descriptors.limits.max_texture_dimension_2d;
+        let bucket_w = bucket_filter_dim(source.size.0, max_dim);
+        let bucket_h = bucket_filter_dim(source.size.1, max_dim);
         let target = CommandTarget::new_filter_only(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
+                width: bucket_w,
+                height: bucket_h,
                 depth_or_array_layers: 1,
             },
             format,
@@ -320,6 +323,14 @@ impl GlowFilter {
             color_attachments: &[target.color_attachments()],
             ..Default::default()
         });
+        render_pass.set_viewport(
+            0.0,
+            0.0,
+            source.size.0 as f32,
+            source.size.1 as f32,
+            0.0,
+            1.0,
+        );
         render_pass.set_pipeline(pipeline);
 
         render_pass.set_bind_group(0, &filter_group, &[]);

@@ -3,7 +3,7 @@
 
 use crate::backend::ActiveFrame;
 use crate::bitmaps::BitmapSamplers;
-use crate::buffer_pool::{BufferPool, PoolEntry};
+use crate::buffer_pool::{AlwaysCompatible, BufferPool, PoolEntry};
 use crate::mesh::BitmapBinds;
 use crate::pipelines::Pipelines;
 use crate::target::{RenderTarget, SwapChainTarget};
@@ -268,6 +268,9 @@ pub struct Texture {
     clamped_nearest: OnceCell<BitmapBinds>,
     copy_count: Cell<u8>,
     _diagnostic_registration: Option<TextureDiagnosticRegistration>,
+    // Declared last so cached bind groups and cloned wgpu handles drop before
+    // returning the underlying texture/view back to the pool.
+    _pool_entry: Option<PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -382,6 +385,7 @@ impl Texture {
             clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
             _diagnostic_registration: None,
+            _pool_entry: None,
         }
     }
 
@@ -401,6 +405,28 @@ impl Texture {
             clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
             _diagnostic_registration: Some(counters.register(kind, bytes)),
+            _pool_entry: None,
+        }
+    }
+
+    pub(crate) fn new_pooled_with_diagnostic(
+        entry: PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
+        counters: &Arc<TextureDiagnosticCounters>,
+        kind: TextureDiagnosticKind,
+        bytes: u64,
+    ) -> Self {
+        let texture = entry.0.clone();
+        let view = entry.1.clone();
+        Self {
+            texture,
+            view,
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
+            copy_count: Cell::new(0),
+            _diagnostic_registration: Some(counters.register(kind, bytes)),
+            _pool_entry: Some(entry),
         }
     }
 

@@ -89,13 +89,13 @@ use self::loader_display::LoaderDisplayWeak;
 /// Flash isn't very good at always recognising when it should be invalidated,
 /// and there's cases such as changing the blend mode which don't always trigger it.
 ///
-const STAMP_BUCKET_LADDER: [u32; 17] = [
-    16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024,
+const STAMP_BUCKET_LADDER: [u32; 11] = [
+    32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536,
 ];
 
-/// Quantizes a `BitmapCache` texture dimension onto a fine-grained 17-step
-/// 1.25x–1.33x reuse ladder (up to 1024, then 128-aligned, capped at 8190) so
-/// dynamically resizing/filtered objects reuse their GPU texture in-place.
+/// Quantizes a `BitmapCache` texture dimension onto an 11-step reuse ladder
+/// (up to 1536, then 256-aligned, capped at 8190) so dynamically resizing /
+/// filtered objects reuse pooled GPU textures without fragmenting bucket pools.
 pub(crate) fn bucket_stamp_dim(n: u32) -> u32 {
     let n = n.max(1);
     for &bucket in &STAMP_BUCKET_LADDER {
@@ -103,9 +103,9 @@ pub(crate) fn bucket_stamp_dim(n: u32) -> u32 {
             return bucket;
         }
     }
-    n.saturating_add(127)
-        .saturating_div(128)
-        .saturating_mul(128)
+    n.saturating_add(255)
+        .saturating_div(256)
+        .saturating_mul(256)
         .min(8190)
 }
 
@@ -1364,15 +1364,15 @@ mod tests {
     }
 
     #[test]
-    fn bucket_stamp_dim_matches_17_tier_ladder() {
-        assert_eq!(bucket_stamp_dim(1), 16);
-        assert_eq!(bucket_stamp_dim(16), 16);
-        assert_eq!(bucket_stamp_dim(17), 24);
+    fn bucket_stamp_dim_matches_11_tier_ladder() {
+        assert_eq!(bucket_stamp_dim(1), 32);
+        assert_eq!(bucket_stamp_dim(32), 32);
+        assert_eq!(bucket_stamp_dim(33), 64);
         assert_eq!(bucket_stamp_dim(121), 128);
         assert_eq!(bucket_stamp_dim(128), 128);
-        assert_eq!(bucket_stamp_dim(129), 160);
+        assert_eq!(bucket_stamp_dim(129), 192);
         assert_eq!(bucket_stamp_dim(769), 1024);
-        assert_eq!(bucket_stamp_dim(1025), 1152);
+        assert_eq!(bucket_stamp_dim(1537), 1792);
         assert_eq!(bucket_stamp_dim(9000), 8190);
         // SWF <= 9 respects 2880px limit by falling back to exact size.
         assert_eq!(bucket_stamp_dimensions(2850, 100, 9), (2850, 100));

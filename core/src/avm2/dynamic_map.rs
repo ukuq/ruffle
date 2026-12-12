@@ -146,6 +146,15 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         }
     }
 
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut DynamicProperty<V>) -> bool) {
+        let before = self.table.len();
+        self.table.retain(|(k, v)| f(k, v));
+        if self.table.len() != before {
+            self.public_index.set(0);
+            self.real_index.set(0);
+        }
+    }
+
     // NOTE: Per the docs on `HashTable::find_bucket_index`, bucket indices are
     // "only meaningful as long as the table is not resized and no entries are
     // added or removed". The current implementation uses tombstones and never

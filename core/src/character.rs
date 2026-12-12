@@ -90,6 +90,10 @@ impl<'gc> BitmapCharacter<'gc> {
         self.handle.borrow_mut().take().is_some()
     }
 
+    pub fn has_cached_handle(&self) -> bool {
+        self.handle.borrow().is_some()
+    }
+
     /// Drops the cached GPU texture handle if it has been idle for at least `idle_ms`.
     pub fn evict_cached_handle_if_idle(&self, now_ms: u64, idle_ms: u64) -> bool {
         if self.handle.borrow().is_none() {
