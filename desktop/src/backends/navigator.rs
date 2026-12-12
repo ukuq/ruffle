@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use url::Url;
@@ -89,6 +90,8 @@ pub struct DesktopNavigatorInterface {
 
     filesystem_access_mode: FilesystemAccessMode,
 
+    auto_allow_sockets: Arc<AtomicBool>,
+
     allow_list: PathAllowList,
 }
 
@@ -98,12 +101,14 @@ impl DesktopNavigatorInterface {
         event_loop: EventLoopProxy<RuffleEvent>,
         initial_allow_list: PathAllowList,
         filesystem_access_mode: FilesystemAccessMode,
+        auto_allow_sockets: Arc<AtomicBool>,
     ) -> Self {
         Self {
             preferences,
             event_loop: Arc::new(Mutex::new(event_loop)),
             allow_list: initial_allow_list,
             filesystem_access_mode,
+            auto_allow_sockets,
         }
     }
 
@@ -187,6 +192,10 @@ impl NavigatorInterface for DesktopNavigatorInterface {
     }
 
     async fn confirm_socket(&self, host: &str, port: u16) -> bool {
+        if self.auto_allow_sockets.load(Ordering::Relaxed) {
+            tracing::info!("Allowing extension-approved socket connection to {host}:{port}");
+            return true;
+        }
         let (notifier, receiver) = oneshot::channel();
         let _ = self
             .event_loop

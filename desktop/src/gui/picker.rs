@@ -103,6 +103,12 @@ impl FilePicker {
         Some(self.show_dialog(dialog, |d| d.pick_folder())?.await?.into())
     }
 
+    pub async fn pick_directory_with_title(&self, title: &str) -> Option<PathBuf> {
+        let dialog = AsyncFileDialog::new().set_title(title);
+
+        Some(self.show_dialog(dialog, |d| d.pick_folder())?.await?.into())
+    }
+
     /// Pick a directory and content to play.
     ///
     /// This can return:

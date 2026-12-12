@@ -15,23 +15,35 @@ use std::str::FromStr;
 use std::time::Duration;
 use url::Url;
 
-fn get_default_save_directory() -> std::path::PathBuf {
+fn default_save_directory_for(dir_name: &str) -> std::path::PathBuf {
     dirs::data_local_dir()
         .expect("Couldn't find a valid data_local dir")
-        .join("ruffle")
+        .join(dir_name)
         .join("SharedObjects")
 }
 
-fn get_default_config_directory() -> std::path::PathBuf {
+fn default_config_directory_for(dir_name: &str) -> std::path::PathBuf {
     dirs::config_local_dir()
         .expect("Couldn't find a valid config_local dir")
-        .join("ruffle")
+        .join(dir_name)
+}
+
+fn default_cache_directory_for(dir_name: &str) -> std::path::PathBuf {
+    dirs::cache_dir()
+        .expect("Couldn't find a valid cache dir")
+        .join(dir_name)
+}
+
+fn get_default_save_directory() -> std::path::PathBuf {
+    default_save_directory_for("ruffle")
+}
+
+fn get_default_config_directory() -> std::path::PathBuf {
+    default_config_directory_for("ruffle")
 }
 
 fn get_default_cache_directory() -> std::path::PathBuf {
-    dirs::cache_dir()
-        .expect("Couldn't find a valid cache dir")
-        .join("ruffle")
+    default_cache_directory_for("ruffle")
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -356,6 +368,24 @@ impl Opt {
                 (parameter.clone(), String::new())
             }
         })
+    }
+
+    /// Rewrites default storage/config/cache directories from `"ruffle"` to a
+    /// custom branding directory name unless the user explicitly overrode them
+    /// on the command line.
+    pub fn apply_branding_dirs(&mut self, dir_name: &str) {
+        if dir_name == "ruffle" {
+            return;
+        }
+        if self.save_directory == get_default_save_directory() {
+            self.save_directory = default_save_directory_for(dir_name);
+        }
+        if self.config == get_default_config_directory() {
+            self.config = default_config_directory_for(dir_name);
+        }
+        if self.cache_directory == get_default_cache_directory() {
+            self.cache_directory = default_cache_directory_for(dir_name);
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use super::dialogs::export_bundle_dialog::ExportBundleDialogConfiguration;
 use super::{DialogDescriptor, FilePicker};
 use crate::backends::DesktopUiBackend;
 use crate::custom_event::RuffleEvent;
+use crate::extension::SharedExtension;
 use crate::gui::movie::{MovieView, MovieViewRenderer, get_movie_view_layout};
 use crate::gui::theme::ThemeController;
 use crate::gui::{MENU_HEIGHT, RuffleGui};
@@ -49,6 +50,7 @@ pub struct GuiController {
     /// If this is set, we should not render the main menu.
     no_gui: bool,
     theme_controller: ThemeController,
+    metrics_overlay_text: String,
     #[cfg(feature = "tracy_images")]
     tracy_frame_captures: crate::tracy::FrameCapturesHolder,
 }
@@ -61,6 +63,7 @@ impl GuiController {
         font_database: &Database,
         initial_movie_url: Option<Url>,
         no_gui: bool,
+        extension: SharedExtension,
     ) -> anyhow::Result<Self> {
         ruffle_render_wgpu::set_configured_max_msaa(preferences.max_msaa());
         let (instance, backend) =
@@ -173,6 +176,7 @@ impl GuiController {
             LaunchOptions::from(&preferences),
             preferences.clone(),
             descriptors.clone(),
+            extension,
         );
         let system_fonts = load_system_fonts(font_database, preferences.language());
         egui_winit.egui_ctx().set_fonts(system_fonts);
@@ -197,6 +201,7 @@ impl GuiController {
             size,
             no_gui,
             theme_controller,
+            metrics_overlay_text: String::new(),
             #[cfg(feature = "tracy_images")]
             tracy_frame_captures,
         })
@@ -302,6 +307,7 @@ impl GuiController {
     }
 
     pub fn close_movie(&mut self, player: &mut PlayerController) {
+        self.metrics_overlay_text.clear();
         player.destroy();
         self.gui.on_player_destroyed();
     }
@@ -403,6 +409,14 @@ impl GuiController {
         )
     }
 
+    pub fn currently_opened(&self) -> Option<&(ContentDescriptor, LaunchOptions)> {
+        self.gui.menu_bar.currently_opened.as_ref()
+    }
+
+    pub fn set_metrics_overlay_text(&mut self, text: String) {
+        self.metrics_overlay_text = text;
+    }
+
     pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
@@ -458,7 +472,11 @@ impl GuiController {
 
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
+        let layout = self.movie_view_layout();
         let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
+            if !self.metrics_overlay_text.is_empty() {
+                paint_metrics_overlay(ui, layout, &self.metrics_overlay_text);
+            }
             self.gui.update(
                 self.egui_winit.egui_ctx(),
                 ui,
@@ -666,6 +684,75 @@ impl GuiController {
     }
 }
 
+fn paint_metrics_overlay(ui: &egui::Ui, layout: super::movie::MovieViewLayout, text: &str) {
+    let scale = f64::from(ui.ctx().pixels_per_point());
+    let rect = egui::Rect::from_min_max(
+        egui::pos2((layout.left / scale) as f32, (layout.top / scale) as f32),
+        egui::pos2(
+            (layout.right() / scale) as f32,
+            (layout.bottom() / scale) as f32,
+        ),
+    )
+    .shrink(5.0);
+    if !rect.is_positive() {
+        return;
+    }
+    // Paint glyphs directly so this overlay has no hit target or focus.
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = egui::Color32::from_white_alpha(225);
+    let galley = painter.layout(
+        text.to_owned(),
+        egui::FontId::proportional(12.0),
+        color,
+        rect.width(),
+    );
+    let pos = rect.left_bottom() - egui::vec2(0.0, galley.size().y);
+    painter.galley_with_override_text_color(
+        pos + egui::vec2(1.0, 1.0),
+        galley.clone(),
+        egui::Color32::from_black_alpha(200),
+    );
+    painter.galley(pos, galley, color);
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn metrics_overlay_draws_without_capturing_input() {
+        let ctx = Context::default();
+        let layout = get_movie_view_layout(false, 640, 480, 1.0, 640, 480);
+        let pos = egui::pos2(12.0, 465.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [egui::Event::PointerMoved(pos), click(true), click(false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(640.0, 480.0),
+                )),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| paint_metrics_overlay(ui, layout, "FPS 30"));
+            output.textures_delta.clear();
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(s.shape, egui::Shape::Text(_)))
+            );
+            assert!(!ctx.egui_wants_pointer_input());
+            assert!(!ctx.egui_wants_keyboard_input());
+        }
+    }
+}
+
 fn default_movie_viewport_size(
     window_size: PhysicalSize<u32>,
     has_menu: bool,
@@ -731,7 +818,7 @@ fn try_wgpu_backend(backend: wgpu::Backends, window: Arc<Window>) -> Option<wgpu
 }
 
 // Load fallback fonts
-fn load_system_fonts(
+pub fn load_system_fonts(
     font_database: &Database,
     locale: unic_langid::LanguageIdentifier,
 ) -> egui::FontDefinitions {

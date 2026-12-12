@@ -1,5 +1,6 @@
 use crate::custom_event::{OpenType, RuffleEvent};
 use crate::diagnostics::{ProcessDiagnosticsSampler, ProcessMetrics};
+use crate::extension::{ExtensionAppContext, SharedExtension};
 use crate::frame_deadline::FrameDeadline;
 use crate::gui::{GuiController, MENU_HEIGHT};
 use crate::performance::PerformanceTracker;
@@ -27,6 +28,7 @@ use winit::window::{Fullscreen, Icon, WindowAttributes, WindowId};
 
 struct MainWindow {
     preferences: GlobalPreferences,
+    extension: SharedExtension,
     gui: GuiController,
     player: PlayerController,
     minimized: bool,
@@ -55,7 +57,7 @@ struct MainWindow {
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
     process_diagnostics: ProcessDiagnosticsSampler,
     diagnostics_enabled: bool,
-    last_diagnostics_log: Instant,
+    last_diagnostics_sample: Instant,
     host_ticks: u64,
     rendered_frames: u64,
     movie_size: Option<LogicalSize<f64>>,
@@ -486,7 +488,7 @@ impl MainWindow {
         }
 
         self.render_movie_if_needed();
-        self.log_diagnostics_if_due();
+        self.update_diagnostics_if_due();
     }
 
     fn handle_player_event(&mut self, event: PlayerEvent) -> bool {
@@ -543,6 +545,10 @@ impl MainWindow {
 
     fn next_wake_time(&self) -> Option<Instant> {
         let mut wake = self.next_frame_time;
+        if self.show_metrics_overlay() {
+            let sample_at = self.last_diagnostics_sample + Duration::from_secs(1);
+            wake = Some(wake.map_or(sample_at, |w| w.min(sample_at)));
+        }
         let player_waiting_for_redraw = !self.minimized
             && !self.occluded
             && self.player.get().is_some_and(|p| p.needs_render());
@@ -552,26 +558,49 @@ impl MainWindow {
         wake
     }
 
-    fn log_diagnostics_if_due(&mut self) {
-        if !self.diagnostics_enabled {
+    fn show_metrics_overlay(&self) -> bool {
+        !self.minimized
+            && !self.occluded
+            && self.player.get().is_some()
+            && self
+                .extension
+                .borrow()
+                .should_show_metrics_overlay(self.gui.currently_opened())
+    }
+
+    fn update_diagnostics_if_due(&mut self) {
+        if self.last_diagnostics_sample.elapsed() < Duration::from_secs(1) {
             return;
         }
-
-        if self.last_diagnostics_log.elapsed() < Duration::from_secs(1) {
+        let show_metrics = self.show_metrics_overlay();
+        if !show_metrics && !self.diagnostics_enabled {
             return;
         }
         let now = Instant::now();
-        self.last_diagnostics_log = now;
+        self.last_diagnostics_sample = now;
 
         let metrics = self.process_diagnostics.sample();
         let perf_snapshot = self.performance.snapshot_and_reset_window(now);
+        if show_metrics {
+            let overlay_text = self
+                .extension
+                .borrow()
+                .metrics_overlay_text(perf_snapshot.render_hz, metrics, self.gui.currently_opened())
+                .unwrap_or_default();
+            self.gui.set_metrics_overlay_text(overlay_text);
+            self.gui.window().request_redraw();
+        }
+        if !self.diagnostics_enabled {
+            return;
+        }
         let renderer_info = self.player.diagnostic_info().unwrap_or_default();
+        let extra_metrics = self.extension.borrow().extra_process_metrics();
 
         match metrics {
             Some(metrics) => tracing::info!(
                 target: "ruffle_desktop::diagnostics",
                 "perf {} {} host_ticks={} rendered_frames={} {}",
-                format_process_metrics(metrics),
+                format_process_metrics(metrics, extra_metrics.as_deref()),
                 perf_snapshot,
                 self.host_ticks,
                 self.rendered_frames,
@@ -589,19 +618,30 @@ impl MainWindow {
     }
 }
 
-fn format_process_metrics(metrics: ProcessMetrics) -> String {
+fn format_process_metrics(metrics: ProcessMetrics, extra: Option<&str>) -> String {
     let cpu = metrics
         .cpu_percent
         .map(|value| format!("{value:.1}"))
         .unwrap_or_else(|| "n/a".to_string());
 
-    format!(
-        "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} cpu_percent={}",
-        bytes_to_mb(metrics.working_set_bytes),
-        bytes_to_mb(metrics.peak_working_set_bytes),
-        bytes_to_mb(metrics.private_bytes),
-        cpu,
-    )
+    if let Some(extra) = extra.filter(|s| !s.is_empty()) {
+        format!(
+            "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} {} cpu_percent={}",
+            bytes_to_mb(metrics.working_set_bytes),
+            bytes_to_mb(metrics.peak_working_set_bytes),
+            bytes_to_mb(metrics.private_bytes),
+            extra,
+            cpu,
+        )
+    } else {
+        format!(
+            "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} cpu_percent={}",
+            bytes_to_mb(metrics.working_set_bytes),
+            bytes_to_mb(metrics.peak_working_set_bytes),
+            bytes_to_mb(metrics.private_bytes),
+            cpu,
+        )
+    }
 }
 
 fn bytes_to_mb(bytes: u64) -> f64 {
@@ -615,6 +655,7 @@ pub struct App {
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
     preferences: GlobalPreferences,
     font_database: fontdb::Database,
+    extension: SharedExtension,
 }
 
 /// Enters the tokio runtime context.
@@ -626,7 +667,10 @@ macro_rules! enter_runtime {
 }
 
 impl App {
-    pub fn new(preferences: GlobalPreferences) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
+    pub fn new(
+        preferences: GlobalPreferences,
+        extension: SharedExtension,
+    ) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
         let event_loop = EventLoop::with_user_event().build()?;
 
         let mut font_database = fontdb::Database::default();
@@ -648,6 +692,7 @@ impl App {
                 event_loop_proxy,
                 font_database,
                 preferences,
+                extension,
             },
             event_loop,
         ))
@@ -675,10 +720,12 @@ impl ApplicationHandler<RuffleEvent> for App {
             let preferred_height = self.preferences.cli.height;
             let start_fullscreen = self.preferences.cli.fullscreen;
 
+            let app_name = self.extension.borrow().branding().app_name;
+
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut window_attributes = WindowAttributes::default()
                 .with_visible(false)
-                .with_title("Ruffle")
+                .with_title(app_name)
                 .with_window_icon(Some(icon))
                 .with_min_inner_size(min_window_size);
 
@@ -712,6 +759,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 &font_database,
                 movie_url.clone(),
                 no_gui,
+                self.extension.clone(),
             )
             .expect("GUI controller should be created");
 
@@ -722,6 +770,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 font_database,
                 preferences.clone(),
                 gui.file_picker(),
+                self.extension.clone(),
             );
 
             if let Some(movie_url) = &movie_url {
@@ -751,6 +800,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             self.main_window = Some(MainWindow {
                 diagnostics_enabled,
                 preferences,
+                extension: self.extension.clone(),
                 gui,
                 player,
                 min_window_size,
@@ -771,7 +821,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 performance: PerformanceTracker::new(now),
                 event_loop_proxy,
                 process_diagnostics: ProcessDiagnosticsSampler::new(),
-                last_diagnostics_log: now,
+                last_diagnostics_sample: now,
                 host_ticks: 0,
                 rendered_frames: 0,
                 movie_size: None,
@@ -833,7 +883,8 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
 
             (Some(main_window), RuffleEvent::CloseFile) => {
-                main_window.gui.window().set_title("Ruffle"); // Reset title since file has been closed.
+                let app_name = self.extension.borrow().branding().app_name;
+                main_window.gui.window().set_title(app_name); // Reset title since file has been closed.
                 main_window.movie_size = None;
                 main_window.last_player_viewport = None;
                 main_window.gui.close_movie(&mut main_window.player);
@@ -841,6 +892,20 @@ impl ApplicationHandler<RuffleEvent> for App {
 
             (Some(main_window), RuffleEvent::ExportBundle) => {
                 main_window.gui.export_bundle();
+            }
+
+            (Some(main_window), RuffleEvent::Extension(payload)) => {
+                let mut ctx = ExtensionAppContext {
+                    event_loop,
+                    event_loop_proxy: &main_window.event_loop_proxy,
+                    preferences: &main_window.preferences,
+                    descriptors: main_window.gui.descriptors(),
+                    font_database: &self.font_database,
+                    file_picker: main_window.gui.file_picker(),
+                };
+                self.extension
+                    .borrow_mut()
+                    .handle_extension_event(payload, &mut ctx);
             }
 
             (Some(main_window), RuffleEvent::EnterFullScreen) => {
@@ -889,12 +954,22 @@ impl ApplicationHandler<RuffleEvent> for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         enter_runtime!(self);
 
-        if let Some(main_window) = &mut self.main_window {
+        if self
+            .extension
+            .borrow_mut()
+            .handle_secondary_window_event(window_id, &event)
+        {
+            return;
+        }
+
+        if let Some(main_window) = &mut self.main_window
+            && main_window.gui.window().id() == window_id
+        {
             main_window.window_event(event_loop, event);
         }
     }
@@ -902,24 +977,30 @@ impl ApplicationHandler<RuffleEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         enter_runtime!(self);
 
+        let mut next_wake = None;
         if let Some(main_window) = &mut self.main_window {
             main_window.about_to_wait(self.gilrs.as_mut());
+            next_wake = main_window.next_wake_time();
+        }
+        if let Some(ext_wake) = self.extension.borrow_mut().about_to_wait() {
+            next_wake = Some(next_wake.map_or(ext_wake, |wake| wake.min(ext_wake)));
+        }
 
-            // The event loop is finished; let's find out how long we need to wait for.
-            // We don't need to worry about earlier update requests, as it's the
-            // only place where we're setting control flow, and events cancel wait.
-            // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
-            // timestamp in the past! Take that into consideration when changing this code.
-            if let Some(next_frame_time) = main_window.next_wake_time() {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_time));
-            }
+        // The event loop is finished; let's find out how long we need to wait for.
+        // We don't need to worry about earlier update requests, as it's the
+        // only place where we're setting control flow, and events cancel wait.
+        // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
+        // timestamp in the past! Take that into consideration when changing this code.
+        if let Some(next_wake) = next_wake {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // `MainWindow` needs a tokio context to properly drop.
+        // `MainWindow` and extension secondary windows need a tokio context to properly drop.
         {
             enter_runtime!(self);
+            self.extension.borrow_mut().on_exit();
             let _ = self.main_window.take();
         }
 

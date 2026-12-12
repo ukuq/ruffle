@@ -5,6 +5,7 @@ use crate::backends::{
 use crate::cli::FilesystemAccessMode;
 use crate::cli::GameModePreference;
 use crate::custom_event::RuffleEvent;
+use crate::extension::SharedExtension;
 use crate::gui::{FilePicker, MovieView};
 use crate::preferences::GlobalPreferences;
 use crate::{CALLSTACK, RENDER_INFO, SWF_INFO};
@@ -32,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use url::Url;
@@ -112,11 +114,11 @@ impl From<&GlobalPreferences> for LaunchOptions {
     }
 }
 
-fn window_title(content_name: &str, custom_title: Option<&str>) -> String {
+fn window_title(app_name: &str, content_name: &str, custom_title: Option<&str>) -> String {
     let name = custom_title
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(content_name);
-    format!("Ruffle - {name}")
+    format!("{app_name} - {name}")
 }
 
 /// Represents a current Player and any associated state with that player,
@@ -141,6 +143,7 @@ impl ActivePlayer {
         font_database: Rc<fontdb::Database>,
         preferences: GlobalPreferences,
         file_picker: FilePicker,
+        extension: &SharedExtension,
     ) -> Self {
         let player_id = PlayerId::new();
         let mut builder = PlayerBuilder::new();
@@ -225,7 +228,8 @@ impl ActivePlayer {
         let movie_url = content.initial_swf_url().clone();
         let readable_name = content.name();
         let initial_allow_list = PathAllowList::new(content_descriptor);
-        let navigator = ExternalNavigatorBackend::new(
+        let auto_allow_sockets = Arc::new(AtomicBool::new(false));
+        let mut navigator = ExternalNavigatorBackend::new(
             opt.player
                 .base
                 .to_owned()
@@ -243,8 +247,17 @@ impl ActivePlayer {
                 event_loop.clone(),
                 initial_allow_list,
                 opt.filesystem_access_mode,
+                auto_allow_sockets.clone(),
             ),
         );
+        let hook_result =
+            extension
+                .borrow_mut()
+                .configure_navigator(&movie_url, &opt, &preferences);
+        if let Some(interceptor) = hook_result.request_interceptor {
+            navigator.set_request_interceptor(interceptor);
+        }
+        auto_allow_sockets.store(hook_result.auto_allow_sockets, Ordering::Relaxed);
 
         if cfg!(feature = "external_video") && preferences.openh264_enabled() {
             #[cfg(feature = "external_video")]
@@ -359,7 +372,12 @@ impl ActivePlayer {
             .with_avm2_dse_enabled(opt.avm2_dse_enabled);
         let player = builder.build();
 
-        window.set_title(&window_title(&readable_name, opt.custom_title.as_deref()));
+        let app_name = extension.borrow().branding().app_name;
+        window.set_title(&window_title(
+            app_name,
+            &readable_name,
+            opt.custom_title.as_deref(),
+        ));
 
         SWF_INFO.with(|i| *i.borrow_mut() = Some(readable_name));
 
@@ -505,6 +523,7 @@ pub struct PlayerController {
     font_database: Rc<fontdb::Database>,
     preferences: GlobalPreferences,
     file_picker: FilePicker,
+    extension: SharedExtension,
 }
 
 impl PlayerController {
@@ -515,6 +534,7 @@ impl PlayerController {
         font_database: fontdb::Database,
         preferences: GlobalPreferences,
         file_picker: FilePicker,
+        extension: SharedExtension,
     ) -> Self {
         Self {
             player: None,
@@ -524,6 +544,7 @@ impl PlayerController {
             font_database: Rc::new(font_database),
             preferences,
             file_picker,
+            extension,
         }
     }
 
@@ -543,11 +564,13 @@ impl PlayerController {
             self.font_database.clone(),
             self.preferences.clone(),
             self.file_picker.clone(),
+            &self.extension,
         ));
     }
 
     pub fn destroy(&mut self) {
         self.player = None;
+        self.extension.borrow_mut().on_movie_closed();
     }
 
     pub fn get(&self) -> Option<MutexGuard<'_, Player>> {
@@ -672,21 +695,24 @@ mod tests {
     #[test]
     fn custom_window_title() {
         assert_eq!(
-            window_title("viewer.swf", Some("Operations Console")),
+            window_title("Ruffle", "viewer.swf", Some("Operations Console")),
             "Ruffle - Operations Console"
         );
     }
 
     #[test]
     fn content_window_title() {
-        assert_eq!(window_title("viewer.swf", None), "Ruffle - viewer.swf");
+        assert_eq!(
+            window_title("Ruffle", "viewer.swf", None),
+            "Ruffle - viewer.swf"
+        );
     }
 
     #[test]
     fn blank_custom_window_title() {
         for name in ["", " \t\n", "\u{2003}"] {
             assert_eq!(
-                window_title("viewer.swf", Some(name)),
+                window_title("Ruffle", "viewer.swf", Some(name)),
                 "Ruffle - viewer.swf"
             );
         }
@@ -696,7 +722,7 @@ mod tests {
     fn custom_window_title_preserves_name() {
         let name = "  Op\u{e9}rations \u{65e5}\u{672c}  ";
         assert_eq!(
-            window_title("viewer.swf", Some(name)),
+            window_title("Ruffle", "viewer.swf", Some(name)),
             format!("Ruffle - {name}")
         );
     }

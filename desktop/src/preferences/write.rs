@@ -209,6 +209,17 @@ impl<'a> PreferencesWriter<'a> {
             values.device_font_renderer = device_font_renderer;
         });
     }
+
+    /// Persists or removes an extension-defined top-level string key in `preferences.toml`.
+    pub fn set_custom_string(&mut self, key: &str, val: Option<String>) {
+        self.0.edit(|_, toml_document| {
+            if let Some(val) = val {
+                toml_document[key] = value(val);
+            } else {
+                toml_document.remove(key);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

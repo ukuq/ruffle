@@ -283,6 +283,17 @@ impl GlobalPreferences {
             .device_font_renderer
     }
 
+    /// Reads an extension-defined top-level string key from `preferences.toml`.
+    pub fn custom_string(&self, key: &str) -> Option<String> {
+        self.preferences
+            .lock()
+            .expect("Non-poisoned preferences")
+            .document()
+            .get(key)
+            .and_then(|item| item.as_str())
+            .map(ToOwned::to_owned)
+    }
+
     pub fn recents<R>(&self, fun: impl FnOnce(&Recents) -> R) -> R {
         fun(&self.recents.lock().expect("Recents is not reentrant"))
     }

@@ -1,4 +1,5 @@
 use crate::custom_event::{OpenType, RuffleEvent};
+use crate::extension::{ExtensionMenuContext, SharedExtension};
 use crate::gui::dialogs::Dialogs;
 use crate::gui::{DebugMessage, text};
 use crate::player::LaunchOptions;
@@ -17,6 +18,7 @@ pub struct MenuBar {
     event_loop: EventLoopProxy<RuffleEvent>,
     default_launch_options: LaunchOptions,
     preferences: GlobalPreferences,
+    extension: SharedExtension,
 
     cached_recents: Option<Vec<Recent>>,
     pub currently_opened: Option<(ContentDescriptor, LaunchOptions)>,
@@ -37,6 +39,7 @@ impl MenuBar {
         event_loop: EventLoopProxy<RuffleEvent>,
         default_launch_options: LaunchOptions,
         preferences: GlobalPreferences,
+        extension: SharedExtension,
     ) -> Self {
         Self {
             event_loop,
@@ -44,6 +47,22 @@ impl MenuBar {
             cached_recents: None,
             currently_opened: None,
             preferences,
+            extension,
+        }
+    }
+
+    fn menu_context<'a>(
+        &'a self,
+        locale: &'a LanguageIdentifier,
+        player_active: bool,
+    ) -> ExtensionMenuContext<'a> {
+        ExtensionMenuContext {
+            locale,
+            event_loop: &self.event_loop,
+            default_launch_options: &self.default_launch_options,
+            currently_opened: self.currently_opened.as_ref(),
+            preferences: &self.preferences,
+            player_active,
         }
     }
 
@@ -177,6 +196,8 @@ impl MenuBar {
                                 player.debug_ui().queue_message(DebugMessage::SearchForDisplayObject);
                             }
                         }
+                        let ctx = self.menu_context(locale, player.is_some());
+                        self.extension.borrow_mut().debug_menu_items(&ctx, ui);
                     });
                 });
                 ui.menu_button(text(locale, "help-menu"), |ui| {
@@ -198,8 +219,14 @@ impl MenuBar {
                         ui.close();
                     }
                 });
+                let ctx = self.menu_context(locale, player.is_some());
+                self.extension.borrow_mut().extra_menu_bar_items(&ctx, ui);
             });
         });
+        let ctx = self.menu_context(locale, player.is_some());
+        self.extension
+            .borrow_mut()
+            .show_extra_overlays(&ctx, egui_ui.ctx());
     }
 
     fn file_menu(
@@ -210,6 +237,9 @@ impl MenuBar {
         player_exists: bool,
     ) {
         ui.menu_button(text(locale, "file-menu"), |ui| {
+            let ctx = self.menu_context(locale, player_exists);
+            self.extension.borrow_mut().file_menu_top_items(&ctx, ui);
+
             if Button::new(text(locale, "file-menu-open-file"))
                 .shortcut_text(ui.ctx().format_shortcut(&Self::SHORTCUT_OPEN))
                 .ui(ui)
