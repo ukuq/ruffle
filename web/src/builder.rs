@@ -1,8 +1,8 @@
 use crate::external_interface::JavascriptInterface;
 use crate::navigator::{OpenUrlMode, WebNavigatorBackend};
 use crate::{
-    DeviceFontRenderer, JavascriptPlayer, RUFFLE_GLOBAL_PANIC, RuffleHandle, ScrollingBehavior,
-    SocketProxy, audio, log_adapter, storage, ui,
+    DeviceFontRenderer, HttpProxy, JavascriptPlayer, RUFFLE_GLOBAL_PANIC, RuffleHandle,
+    ScrollingBehavior, SocketProxy, audio, log_adapter, storage, ui,
 };
 use js_sys::{Promise, RegExp};
 use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
@@ -59,6 +59,7 @@ pub struct RuffleInstanceBuilder {
     pub(crate) open_url_mode: OpenUrlMode,
     pub(crate) allow_networking: NetworkingAccessMode,
     pub(crate) socket_proxy: Vec<SocketProxy>,
+    pub(crate) http_proxy: Vec<HttpProxy>,
     pub(crate) credential_allow_list: Vec<String>,
     pub(crate) player_runtime: PlayerRuntime,
     pub(crate) volume: f32,
@@ -99,6 +100,7 @@ impl Default for RuffleInstanceBuilder {
             open_url_mode: OpenUrlMode::Allow,
             allow_networking: NetworkingAccessMode::All,
             socket_proxy: vec![],
+            http_proxy: vec![],
             credential_allow_list: vec![],
             player_runtime: PlayerRuntime::FlashPlayer,
             volume: 1.0,
@@ -107,7 +109,7 @@ impl Default for RuffleInstanceBuilder {
             gamepad_button_mapping: HashMap::new(),
             url_rewrite_rules: vec![],
             scrolling_behavior: ScrollingBehavior::Smart,
-            device_font_renderer: DeviceFontRenderer::Embedded,
+            device_font_renderer: DeviceFontRenderer::Canvas,
         }
     }
 }
@@ -284,6 +286,11 @@ impl RuffleInstanceBuilder {
         })
     }
 
+    #[wasm_bindgen(js_name = "addHttpProxy")]
+    pub fn add_http_proxy(&mut self, origin: String, proxy_url: String) {
+        self.http_proxy.push(HttpProxy { origin, proxy_url })
+    }
+
     #[wasm_bindgen(js_name = "setCredentialAllowList")]
     pub fn set_credential_allow_list(&mut self, value: Vec<String>) {
         self.credential_allow_list = value;
@@ -380,6 +387,39 @@ impl RuffleInstanceBuilder {
 }
 
 impl RuffleInstanceBuilder {
+    pub fn setup_canvas_fonts(&self, player: &mut Player) {
+        for default in [
+            DefaultFont::Sans,
+            DefaultFont::Serif,
+            DefaultFont::Typewriter,
+            DefaultFont::JapaneseGothicMono,
+            DefaultFont::JapaneseGothic,
+            DefaultFont::JapaneseMincho,
+        ] {
+            player.set_default_font(
+                default,
+                vec![Self::canvas_generic_font(default).to_string()],
+            );
+        }
+
+        for (default, names) in &self.default_fonts {
+            let mut names = names.clone();
+            let generic = Self::canvas_generic_font(*default);
+            if !names.iter().any(|name| name == generic) {
+                names.push(generic.to_string());
+            }
+            player.set_default_font(*default, names);
+        }
+    }
+
+    fn canvas_generic_font(font: DefaultFont) -> &'static str {
+        match font {
+            DefaultFont::Serif | DefaultFont::JapaneseMincho => "serif",
+            DefaultFont::Typewriter | DefaultFont::JapaneseGothicMono => "monospace",
+            DefaultFont::Sans | DefaultFont::JapaneseGothic => "sans-serif",
+        }
+    }
+
     pub fn setup_fonts(&self, player: &mut Player) {
         for (font_name, bytes) in &self.custom_fonts {
             let bytes_slice = &bytes[..];
@@ -653,6 +693,7 @@ impl RuffleInstanceBuilder {
             log_subscriber,
             self.open_url_mode,
             self.socket_proxy.clone(),
+            self.http_proxy.clone(),
             self.credential_allow_list.clone(),
         )
     }
@@ -736,8 +777,12 @@ impl RuffleInstanceBuilder {
             core.set_allow_fullscreen(self.allow_fullscreen);
             core.set_window_mode(self.wmode.as_deref().unwrap_or("window"));
 
-            if matches!(self.device_font_renderer, DeviceFontRenderer::Embedded) {
-                self.setup_fonts(&mut core);
+            match self.device_font_renderer {
+                DeviceFontRenderer::Embedded => self.setup_fonts(&mut core),
+                DeviceFontRenderer::Canvas => {
+                    self.setup_fonts(&mut core);
+                    self.setup_canvas_fonts(&mut core);
+                }
             }
         }
 

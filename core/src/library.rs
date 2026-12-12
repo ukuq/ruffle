@@ -13,6 +13,12 @@ use ruffle_wstr::{WStr, WString};
 use swf::CharacterId;
 
 use crate::backend::ui::{FontDefinition, UiBackend};
+use crate::cache_policy::{
+    CachePolicy, MAX_GLYPH_SWEEP_EVICTIONS_PER_FRAME, MAX_GLYPH_SWEEP_FONTS_PER_FRAME,
+    MAX_GLYPH_SWEEP_GLYPHS_PER_FRAME, MAX_SWF_CHAR_EVICTIONS_PER_FRAME,
+    MAX_SWF_CHAR_SWEEP_PER_FRAME, cache_clock_ms,
+};
+use crate::filter_stamp_cache::FilterStampCache;
 use crate::font::DefaultFont;
 use fnv::{FnvHashMap, FnvHashSet};
 use std::collections::HashMap;
@@ -345,6 +351,89 @@ impl<'gc> MovieLibrary<'gc> {
     pub fn try_avm2_domain(&self) -> Option<Avm2Domain<'gc>> {
         self.avm2_domain
     }
+
+    /// Immediately releases GPU render caches (immutable bitmap fill handles, Graphic
+    /// tessellations, MorphShape frame handles, and embedded SWF glyph handles) for
+    /// this movie while preserving lightweight SWF metadata so any lingering off-stage
+    /// references remain safe and re-upload on demand.
+    pub fn evict_render_caches(&self) -> usize {
+        let mut evicted = 0;
+        for character in self.characters.values() {
+            match character {
+                Character::Bitmap(bitmap) => {
+                    if bitmap.clear_cached_handle() {
+                        evicted += 1;
+                    }
+                }
+                Character::Graphic(graphic) => {
+                    evicted += graphic.clear_tessellation_cache();
+                }
+                Character::MorphShape(morph) => {
+                    evicted += morph.clear_shape_handles();
+                }
+                Character::Font(font) => {
+                    evicted += font.evict_all_swf_glyph_handles();
+                }
+                _ => {}
+            }
+        }
+        evicted
+    }
+
+    /// Scans up to `max_scan` characters starting from `*char_cursor` and evicts up to
+    /// `max_evict` idle GPU render handles. Returns `(scanned, evicted, wrapped_around)`.
+    fn sweep_idle_characters_bounded(
+        &self,
+        now_ms: u64,
+        bitmap_idle_ms: Option<u64>,
+        shape_idle_ms: Option<u64>,
+        char_cursor: &mut usize,
+        max_scan: usize,
+        max_evict: usize,
+    ) -> (usize, usize, bool) {
+        let len = self.characters.len();
+        if len == 0 || max_scan == 0 || max_evict == 0 {
+            *char_cursor = 0;
+            return (0, 0, true);
+        }
+        let start = *char_cursor % len;
+        let mut scanned = 0;
+        let mut evicted = 0;
+        for character in self.characters.values().skip(start) {
+            if scanned >= max_scan || evicted >= max_evict {
+                break;
+            }
+            match character {
+                Character::Bitmap(bitmap) => {
+                    if let Some(idle_ms) = bitmap_idle_ms
+                        && bitmap.evict_cached_handle_if_idle(now_ms, idle_ms)
+                    {
+                        evicted += 1;
+                    }
+                }
+                Character::Graphic(graphic) => {
+                    if let Some(idle_ms) = shape_idle_ms {
+                        evicted += graphic.evict_tessellation_if_idle(now_ms, idle_ms);
+                    }
+                }
+                Character::MorphShape(morph) => {
+                    if let Some(idle_ms) = shape_idle_ms {
+                        evicted += morph.evict_shape_handles_if_idle(now_ms, idle_ms);
+                    }
+                }
+                _ => {}
+            }
+            scanned += 1;
+        }
+        let next = start + scanned;
+        if next >= len {
+            *char_cursor = 0;
+            (scanned, evicted, true)
+        } else {
+            *char_cursor = next;
+            (scanned, evicted, false)
+        }
+    }
 }
 
 pub struct MovieLibrarySource<'a, 'gc> {
@@ -430,6 +519,39 @@ pub struct Library<'gc> {
     /// A list of the symbols associated with specific AVM2 constructor
     /// prototypes.
     avm2_class_registry: Avm2ClassRegistry<'gc>,
+
+    /// Cross-frame and cross-instance cache of rendered filtered display object stamps.
+    #[collect(require_static)]
+    filter_stamp_cache: FilterStampCache,
+
+    /// Optional idle-expiry policy for SWF render/shape/glyph caches.
+    #[collect(require_static)]
+    cache_policy: CachePolicy,
+
+    /// Round-robin cursors for bounded per-frame idle cache sweeping.
+    #[collect(require_static)]
+    sweep_state: LibrarySweepState,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct LibraryMemoryStats {
+    pub movie_libraries: usize,
+    pub movie_swf_bytes: u64,
+    pub movie_characters: usize,
+    pub live_bitmap_handles: usize,
+    pub live_shape_handles: usize,
+    pub movie_sounds: usize,
+    pub avm2_class_registry: usize,
+}
+
+#[derive(Default)]
+struct LibrarySweepState {
+    swf_movie_cursor: usize,
+    swf_char_cursor: usize,
+    swf_glyph_font_cursor: usize,
+    swf_glyph_slot_cursor: usize,
+    font_face_font_cursor: usize,
+    font_face_slot_cursor: usize,
 }
 
 impl<'gc> Library<'gc> {
@@ -443,6 +565,35 @@ impl<'gc> Library<'gc> {
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
+            filter_stamp_cache: FilterStampCache::new(),
+            cache_policy: CachePolicy::from_env(),
+            sweep_state: LibrarySweepState::default(),
+        }
+    }
+
+    pub fn set_cache_policy(&mut self, policy: CachePolicy) {
+        self.cache_policy = policy;
+    }
+
+    pub fn cache_policy(&self) -> CachePolicy {
+        self.cache_policy
+    }
+
+    /// Immediately releases GPU render caches (bitmap fills, shape tessellations,
+    /// morph handles, embedded glyph handles) for a movie being unloaded.
+    pub fn evict_movie_render_caches(&self, movie: SwfMovie<'gc>) -> usize {
+        if let Some(library) = self.movie_libraries.get(movie) {
+            let evicted = library.evict_render_caches();
+            if evicted > 0 {
+                tracing::debug!(
+                    url = movie.url(),
+                    evicted,
+                    "Evicted GPU render caches for unloaded SWF movie"
+                );
+            }
+            evicted
+        } else {
+            0
         }
     }
 
@@ -475,13 +626,12 @@ impl<'gc> Library<'gc> {
         }
 
         let mut result = vec![];
-        // First try to find any exactly matching fonts.
+        // First try to find exactly matching fonts in the configured order.
         for name in self.default_font_names.entry(name).or_default().clone() {
             let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
             if let Some(font) = self.get_or_load_exact_device_font(&query, ui, renderer, gc_context)
             {
                 result.push(font);
-                break; // TODO: Return multiple fonts when it's needed.
             }
         }
 
@@ -491,7 +641,6 @@ impl<'gc> Library<'gc> {
                 let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
                 if let Some(font) = self.device_fonts.find(&query) {
                     result.push(font);
-                    break; // TODO: Return multiple fonts when it's needed.
                 }
             }
         }
@@ -577,20 +726,70 @@ impl<'gc> Library<'gc> {
             .collect();
 
         if !fonts.is_empty() {
-            return fonts;
+            return self.with_default_sans_fallbacks(
+                fonts,
+                query.is_bold,
+                query.is_italic,
+                ui,
+                renderer,
+                gc_context,
+            );
         }
 
         // When the backend failed (or doesn't support sorting fonts), fall back
         // to loading one font only without sorting.
-        let font = self.get_or_load_device_font(
-            &query.name,
+        let mut fonts = self
+            .get_or_load_device_font(
+                &query.name,
+                query.is_bold,
+                query.is_italic,
+                ui,
+                renderer,
+                gc_context,
+            )
+            .map(|font| vec![font])
+            .unwrap_or_default();
+
+        fonts = self.with_default_sans_fallbacks(
+            fonts,
             query.is_bold,
             query.is_italic,
             ui,
             renderer,
             gc_context,
         );
-        font.map(|font| vec![font]).unwrap_or_default()
+
+        fonts
+    }
+
+    fn with_default_sans_fallbacks(
+        &mut self,
+        mut fonts: Vec<Font<'gc>>,
+        is_bold: bool,
+        is_italic: bool,
+        ui: &dyn UiBackend,
+        renderer: &mut dyn RenderBackend,
+        gc_context: &Mutation<'gc>,
+    ) -> Vec<Font<'gc>> {
+        let fallback_fonts = self.default_font(
+            DefaultFont::Sans,
+            is_bold,
+            is_italic,
+            ui,
+            renderer,
+            gc_context,
+        );
+
+        for fallback_font in fallback_fonts {
+            if !fonts
+                .iter()
+                .any(|font| font.descriptor() == fallback_font.descriptor())
+            {
+                fonts.push(fallback_font);
+            }
+        }
+
+        fonts
     }
 
     pub fn get_or_sort_device_fonts(
@@ -725,13 +924,231 @@ impl<'gc> Library<'gc> {
         &mut self.avm2_class_registry
     }
 
-    /// Evicts cached font resources that haven't been used, across all device
-    /// fonts. Meant to be called once per rendered frame.
-    pub fn sweep_font_caches(&self) {
+    pub fn filter_stamp_cache(&self) -> &FilterStampCache {
+        &self.filter_stamp_cache
+    }
+
+    pub fn filter_stamp_cache_mut(&mut self) -> &mut FilterStampCache {
+        &mut self.filter_stamp_cache
+    }
+
+    pub fn memory_diagnostic_stats(&self) -> LibraryMemoryStats {
+        let mut stats = LibraryMemoryStats {
+            movie_libraries: self.movie_libraries.0.len(),
+            avm2_class_registry: self.avm2_class_registry.class_map.len(),
+            ..Default::default()
+        };
+        for (movie, lib) in &self.movie_libraries.0 {
+            stats.movie_swf_bytes = stats
+                .movie_swf_bytes
+                .saturating_add(movie.data().len() as u64);
+            stats.movie_characters = stats
+                .movie_characters
+                .saturating_add(lib.characters.len());
+            for character in lib.characters.values() {
+                match character {
+                    Character::Bitmap(bitmap) => {
+                        if bitmap.has_cached_handle() {
+                            stats.live_bitmap_handles =
+                                stats.live_bitmap_handles.saturating_add(1);
+                        }
+                    }
+                    Character::Graphic(graphic) => {
+                        stats.live_shape_handles = stats
+                            .live_shape_handles
+                            .saturating_add(graphic.tessellation_cache_len());
+                    }
+                    Character::MorphShape(morph) => {
+                        stats.live_shape_handles = stats
+                            .live_shape_handles
+                            .saturating_add(morph.live_shape_handle_count());
+                    }
+                    Character::Sound(_) => {
+                        stats.movie_sounds = stats.movie_sounds.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stats
+    }
+
+    /// Evicts cached font resources, idle/evicted filter stamps, and any configured
+    /// bounded idle-expiry SWF / shape / glyph GPU caches.
+    /// Meant to be called once per rendered frame.
+    pub fn sweep_font_caches(&mut self) {
         for font in self.device_fonts.iter_all() {
             font.sweep_caches();
         }
+        self.filter_stamp_cache.end_frame();
+
+        if !self.cache_policy.any_enabled() {
+            return;
+        }
+        let now_ms = cache_clock_ms();
+        self.sweep_idle_swf_characters_bounded(now_ms);
+        self.sweep_idle_glyph_caches_bounded(now_ms);
     }
+
+    fn sweep_idle_swf_characters_bounded(&mut self, now_ms: u64) {
+        let bitmap_idle_ms = self.cache_policy.swf_bitmap_idle_ms();
+        let shape_idle_ms = self.cache_policy.shape_idle_ms();
+        if bitmap_idle_ms.is_none() && shape_idle_ms.is_none() {
+            return;
+        }
+
+        let movie_count = self.movie_libraries.0.len();
+        if movie_count == 0 {
+            return;
+        }
+
+        let mut remaining_scan = MAX_SWF_CHAR_SWEEP_PER_FRAME;
+        let mut remaining_evict = MAX_SWF_CHAR_EVICTIONS_PER_FRAME;
+        let mut movies_visited = 0;
+
+        while remaining_scan > 0 && remaining_evict > 0 && movies_visited < movie_count {
+            let idx = self.sweep_state.swf_movie_cursor % movie_count;
+            let Some(lib) = self.movie_libraries.0.values().nth(idx) else {
+                break;
+            };
+            let (scanned, evicted, wrapped) = lib.sweep_idle_characters_bounded(
+                now_ms,
+                bitmap_idle_ms,
+                shape_idle_ms,
+                &mut self.sweep_state.swf_char_cursor,
+                remaining_scan,
+                remaining_evict,
+            );
+            remaining_scan = remaining_scan.saturating_sub(scanned);
+            remaining_evict = remaining_evict.saturating_sub(evicted);
+            if wrapped {
+                self.sweep_state.swf_movie_cursor = (idx + 1) % movie_count;
+                movies_visited += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sweep_idle_glyph_caches_bounded(&mut self, now_ms: u64) {
+        let swf_glyph_idle_ms = self.cache_policy.swf_glyph_idle_ms();
+        let font_face_idle_ms = self.cache_policy.font_face_idle_ms();
+        if swf_glyph_idle_ms.is_none() && font_face_idle_ms.is_none() {
+            return;
+        }
+
+        let (swf_font_budget, swf_glyph_budget, swf_evict_budget) = match (
+            swf_glyph_idle_ms.is_some(),
+            font_face_idle_ms.is_some(),
+        ) {
+            (true, true) => (
+                MAX_GLYPH_SWEEP_FONTS_PER_FRAME / 2,
+                MAX_GLYPH_SWEEP_GLYPHS_PER_FRAME / 2,
+                MAX_GLYPH_SWEEP_EVICTIONS_PER_FRAME / 2,
+            ),
+            (true, false) => (
+                MAX_GLYPH_SWEEP_FONTS_PER_FRAME,
+                MAX_GLYPH_SWEEP_GLYPHS_PER_FRAME,
+                MAX_GLYPH_SWEEP_EVICTIONS_PER_FRAME,
+            ),
+            (false, _) => (0, 0, 0),
+        };
+
+        let mut used_fonts = 0usize;
+        let mut used_glyphs = 0usize;
+        let mut used_evictions = 0usize;
+
+        if let Some(idle_ms) = swf_glyph_idle_ms {
+            let embedded_fonts: Vec<Font<'gc>> = self
+                .movie_libraries
+                .0
+                .values()
+                .flat_map(|lib| lib.fonts.iter_all())
+                .chain(self.global_fonts.iter_all())
+                .collect();
+            let (f, g, e) = sweep_font_list_bounded(
+                &embedded_fonts,
+                false,
+                now_ms,
+                idle_ms,
+                &mut self.sweep_state.swf_glyph_font_cursor,
+                &mut self.sweep_state.swf_glyph_slot_cursor,
+                swf_font_budget,
+                swf_glyph_budget,
+                swf_evict_budget,
+            );
+            used_fonts += f;
+            used_glyphs += g;
+            used_evictions += e;
+        }
+
+        if let Some(idle_ms) = font_face_idle_ms {
+            // Carry over any unused budget from the embedded-SWF glyph pass.
+            let rem_fonts = MAX_GLYPH_SWEEP_FONTS_PER_FRAME.saturating_sub(used_fonts);
+            let rem_glyphs = MAX_GLYPH_SWEEP_GLYPHS_PER_FRAME.saturating_sub(used_glyphs);
+            let rem_evictions = MAX_GLYPH_SWEEP_EVICTIONS_PER_FRAME.saturating_sub(used_evictions);
+            let device_fonts: Vec<Font<'gc>> = self.device_fonts.iter_all().collect();
+            sweep_font_list_bounded(
+                &device_fonts,
+                true,
+                now_ms,
+                idle_ms,
+                &mut self.sweep_state.font_face_font_cursor,
+                &mut self.sweep_state.font_face_slot_cursor,
+                rem_fonts,
+                rem_glyphs,
+                rem_evictions,
+            );
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn sweep_font_list_bounded<'gc>(
+    fonts: &[Font<'gc>],
+    is_font_face: bool,
+    now_ms: u64,
+    idle_ms: u64,
+    font_cursor: &mut usize,
+    slot_cursor: &mut usize,
+    max_fonts: usize,
+    max_glyphs: usize,
+    max_evictions: usize,
+) -> (usize, usize, usize) {
+    if fonts.is_empty() || max_fonts == 0 || max_glyphs == 0 || max_evictions == 0 {
+        return (0, 0, 0);
+    }
+    let mut fonts_visited = 0usize;
+    let mut glyphs_scanned = 0usize;
+    let mut evicted_total = 0usize;
+    let font_limit = max_fonts.min(fonts.len());
+
+    while fonts_visited < font_limit
+        && glyphs_scanned < max_glyphs
+        && evicted_total < max_evictions
+    {
+        let idx = *font_cursor % fonts.len();
+        let font = fonts[idx];
+        let prev_slot = *slot_cursor;
+        let (scanned, evicted) = font.evict_idle_glyphs_bounded(
+            is_font_face,
+            now_ms,
+            idle_ms,
+            slot_cursor,
+            max_glyphs - glyphs_scanned,
+            max_evictions - evicted_total,
+        );
+        glyphs_scanned += scanned;
+        evicted_total += evicted;
+        fonts_visited += 1;
+
+        // Advance to next font when we completed or wrapped this font's glyph array.
+        if scanned == 0 || *slot_cursor <= prev_slot {
+            *slot_cursor = 0;
+            *font_cursor = (idx + 1) % fonts.len();
+        }
+    }
+    (fonts_visited, glyphs_scanned, evicted_total)
 }
 
 #[derive(Collect, Default)]

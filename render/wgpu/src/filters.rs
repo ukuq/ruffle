@@ -7,6 +7,7 @@ mod glow;
 mod shader;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::buffer_pool::TexturePool;
@@ -27,14 +28,16 @@ use wgpu::vertex_attr_array;
 #[derive(Debug)]
 pub struct FilterSource<'a> {
     pub texture: &'a wgpu::Texture,
+    pub view: &'a wgpu::TextureView,
     pub point: (u32, u32),
     pub size: (u32, u32),
 }
 
 impl<'a> FilterSource<'a> {
-    pub fn for_entire_texture(texture: &'a wgpu::Texture) -> Self {
+    pub fn for_entire_texture(texture: &'a wgpu::Texture, view: &'a wgpu::TextureView) -> Self {
         Self {
             texture,
+            view,
             point: (0, 0),
             size: (texture.width(), texture.height()),
         }
@@ -185,6 +188,27 @@ impl<'a> FilterSource<'a> {
     }
 }
 
+pub fn normalize_soft_filter_scale_percent(percent: u8) -> u8 {
+    match percent {
+        0..=62 => 50,
+        63..=87 => 75,
+        _ => 100,
+    }
+}
+
+fn resolve_env_soft_filter_scale_percent() -> Option<u8> {
+    let raw = std::env::var("RUFFLE_GPU_SOFT_FILTER_SCALE").ok()?;
+    match raw.trim().parse::<u8>() {
+        Ok(v @ (50 | 75 | 100)) => Some(v),
+        _ => {
+            tracing::warn!(
+                "Ignoring invalid RUFFLE_GPU_SOFT_FILTER_SCALE={raw:?} (allowed: 50, 75, 100)"
+            );
+            None
+        }
+    }
+}
+
 pub struct Filters {
     pub blur: BlurFilter,
     pub color_matrix: ColorMatrixFilter,
@@ -192,10 +216,21 @@ pub struct Filters {
     pub glow: GlowFilter,
     pub bevel: BevelFilter,
     pub displacement_map: DisplacementMapFilter,
+    env_soft_filter_scale_percent: Option<u8>,
+    soft_filter_scale_percent: AtomicU8,
+    soft_filter_scale_pinned: AtomicBool,
+    last_viewport_width: AtomicU32,
+    last_viewport_height: AtomicU32,
+}
+
+pub struct FilterOutput {
+    pub target: CommandTarget,
+    pub logical_size: (u32, u32),
 }
 
 impl Filters {
     pub fn new(device: &wgpu::Device) -> Self {
+        let env_scale = resolve_env_soft_filter_scale_percent();
         Self {
             blur: BlurFilter::new(device),
             color_matrix: ColorMatrixFilter::new(device),
@@ -203,7 +238,82 @@ impl Filters {
             glow: GlowFilter::new(device),
             bevel: BevelFilter::new(device),
             displacement_map: DisplacementMapFilter::new(device),
+            env_soft_filter_scale_percent: env_scale,
+            soft_filter_scale_percent: AtomicU8::new(env_scale.unwrap_or(100)),
+            soft_filter_scale_pinned: AtomicBool::new(env_scale.is_some()),
+            last_viewport_width: AtomicU32::new(0),
+            last_viewport_height: AtomicU32::new(0),
         }
+    }
+
+    pub fn soft_filter_scale_percent(&self) -> u8 {
+        self.soft_filter_scale_percent.load(Ordering::Relaxed)
+    }
+
+    pub fn set_soft_filter_scale_percent(&self, percent: u8) -> u8 {
+        let normalized = normalize_soft_filter_scale_percent(percent);
+        self.soft_filter_scale_pinned.store(true, Ordering::Relaxed);
+        self.soft_filter_scale_percent
+            .store(normalized, Ordering::Relaxed);
+        normalized
+    }
+
+    /// Sets an explicit soft-filter blur scale (`Some(50 | 75 | 100)`), or clears
+    /// the override (`None`) to fall back to `RUFFLE_GPU_SOFT_FILTER_SCALE` /
+    /// automatic viewport-based scaling.
+    pub fn set_soft_filter_scale_override(&self, percent: Option<u8>) -> u8 {
+        match percent {
+            Some(value) => {
+                let normalized = self.set_soft_filter_scale_percent(value);
+                tracing::info!("Glow/drop-shadow blur resolution: {normalized}%");
+                normalized
+            }
+            None => {
+                if let Some(env_value) = self.env_soft_filter_scale_percent {
+                    self.soft_filter_scale_pinned.store(true, Ordering::Relaxed);
+                    self.soft_filter_scale_percent
+                        .store(env_value, Ordering::Relaxed);
+                    env_value
+                } else {
+                    self.soft_filter_scale_pinned
+                        .store(false, Ordering::Relaxed);
+                    let w = self.last_viewport_width.load(Ordering::Relaxed);
+                    let h = self.last_viewport_height.load(Ordering::Relaxed);
+                    self.update_auto_soft_filter_scale_for_viewport(w, h);
+                    self.soft_filter_scale_percent()
+                }
+            }
+        }
+    }
+
+    /// Automatically adapts `soft_filter_scale` for QHD/4K viewports unless the
+    /// user explicitly pinned a value via env var or `set_soft_filter_scale_percent`.
+    pub fn update_auto_soft_filter_scale_for_viewport(&self, width: u32, height: u32) {
+        self.last_viewport_width.store(width, Ordering::Relaxed);
+        self.last_viewport_height.store(height, Ordering::Relaxed);
+        if self.soft_filter_scale_pinned.load(Ordering::Relaxed) {
+            return;
+        }
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        let auto_percent = if pixels >= 3400 * 1800 {
+            50
+        } else if pixels >= 2560 * 1440 {
+            75
+        } else {
+            100
+        };
+        let prev = self
+            .soft_filter_scale_percent
+            .swap(auto_percent, Ordering::Relaxed);
+        if prev != auto_percent {
+            tracing::info!(
+                "Viewport {width}x{height}: auto soft_filter_scale={auto_percent}% (override with --soft-filter-scale or RUFFLE_GPU_SOFT_FILTER_SCALE)"
+            );
+        }
+    }
+
+    pub fn soft_filter_scale(&self) -> f32 {
+        f32::from(self.soft_filter_scale_percent()) / 100.0
     }
 
     pub fn apply(
@@ -214,7 +324,8 @@ impl Filters {
         staging_belt: &mut StagingBelt,
         source: FilterSource,
         filter: Filter,
-    ) -> CommandTarget {
+    ) -> FilterOutput {
+        let logical_size = source.size;
         let target = match filter {
             Filter::ColorMatrixFilter(filter) => Some(descriptors.filters.color_matrix.apply(
                 descriptors,
@@ -224,14 +335,19 @@ impl Filters {
                 &source,
                 &filter,
             )),
-            Filter::BlurFilter(filter) => descriptors.filters.blur.apply(
-                descriptors,
-                texture_pool,
-                draw_encoder,
-                staging_belt,
-                &source,
-                &filter,
-            ),
+            Filter::BlurFilter(filter) => descriptors
+                .filters
+                .blur
+                .apply_bucketed(
+                    descriptors,
+                    texture_pool,
+                    draw_encoder,
+                    staging_belt,
+                    &source,
+                    &filter,
+                    1.0,
+                )
+                .map(|res| res.target),
             Filter::ShaderFilter(shader) => Some(descriptors.filters.shader.apply(
                 descriptors,
                 texture_pool,
@@ -248,6 +364,7 @@ impl Filters {
                 &filter,
                 &self.blur,
                 (0.0, 0.0),
+                self.soft_filter_scale(),
             )),
             Filter::DropShadowFilter(filter) => Some(DropShadowFilter::apply(
                 descriptors,
@@ -258,6 +375,7 @@ impl Filters {
                 &filter,
                 &self.blur,
                 &self.glow,
+                self.soft_filter_scale(),
             )),
             Filter::BevelFilter(filter) => Some(descriptors.filters.bevel.apply(
                 descriptors,
@@ -317,7 +435,10 @@ impl Filters {
         // a clear (in case no other draw commands were issued, we still need
         // the background clear color applied)
         target.ensure_cleared(draw_encoder);
-        target
+        FilterOutput {
+            target,
+            logical_size,
+        }
     }
 }
 

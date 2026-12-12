@@ -1,5 +1,5 @@
 use crate::backend::RenderTargetMode;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{TexturePool, bucket_filter_dim};
 use crate::descriptors::Descriptors;
 use crate::filters::{FilterSource, FilterVertex, VERTEX_BUFFERS_DESCRIPTION_FILTERS};
 use crate::surface::target::CommandTarget;
@@ -9,6 +9,13 @@ use std::sync::OnceLock;
 use swf::BlurFilter as BlurFilterArgs;
 use wgpu::util::StagingBelt;
 use wgpu::{BufferSlice, CommandEncoder, RenderPipeline, TextureView};
+
+/// A blurred result stored in the top-left `logical_size` subregion of a
+/// potentially larger bucketed pooled `CommandTarget`.
+pub struct BlurredSubregion {
+    pub target: CommandTarget,
+    pub logical_size: (u32, u32),
+}
 
 /// This is a 1:1 match of `struct Filter` in `blur.wgsl`. See that, and the usage below, for more info.
 /// Since WebGL requires 16 byte struct size (alignment), some of these fields (namely m2 and last_weight)
@@ -24,12 +31,15 @@ struct BlurUniform {
     first_weight: f32,
     last_offset: f32,
     last_weight: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
 }
 
 pub struct BlurFilter {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     vertex_buffer: wgpu::Buffer,
+    subregion_vertex_buffer: wgpu::Buffer,
     uniform_buffer: wgpu::Buffer,
     vertices_size: wgpu::BufferSize,
     uniform_size: wgpu::BufferSize,
@@ -80,6 +90,12 @@ impl BlurFilter {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let subregion_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: vertices_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -98,6 +114,7 @@ impl BlurFilter {
             pipelines: Default::default(),
             pipeline_layout,
             vertex_buffer,
+            subregion_vertex_buffer,
             uniform_buffer,
             bind_group_layout,
             vertices_size: wgpu::BufferSize::new(vertices_size).expect("Definitely not zero."),
@@ -146,6 +163,9 @@ impl BlurFilter {
         })
     }
 
+    /// Runs the blur filter, reusing bucketed scratch textures for all
+    /// intermediate passes and returning an exact-sized `CommandTarget` for
+    /// callers expecting full-texture UV coverage.
     pub fn apply(
         &self,
         descriptors: &Descriptors,
@@ -155,142 +175,310 @@ impl BlurFilter {
         source: &FilterSource,
         filter: &BlurFilterArgs,
     ) -> Option<CommandTarget> {
+        self.apply_internal(
+            descriptors,
+            texture_pool,
+            draw_encoder,
+            staging_belt,
+            source,
+            filter,
+            1.0,
+            true,
+        )
+        .map(|res| res.target)
+    }
+
+    /// Runs the blur filter into a bucketed scratch texture at an optional
+    /// downscale factor (`0.5`, `0.75`, or `1.0`), returning both the bucketed
+    /// target and the active top-left `logical_size`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn apply_bucketed(
+        &self,
+        descriptors: &Descriptors,
+        texture_pool: &mut TexturePool,
+        draw_encoder: &mut wgpu::CommandEncoder,
+        staging_belt: &mut StagingBelt,
+        source: &FilterSource,
+        filter: &BlurFilterArgs,
+        scale: f32,
+    ) -> Option<BlurredSubregion> {
+        self.apply_internal(
+            descriptors,
+            texture_pool,
+            draw_encoder,
+            staging_belt,
+            source,
+            filter,
+            scale,
+            false,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn apply_internal(
+        &self,
+        descriptors: &Descriptors,
+        texture_pool: &mut TexturePool,
+        draw_encoder: &mut wgpu::CommandEncoder,
+        staging_belt: &mut StagingBelt,
+        source: &FilterSource,
+        filter: &BlurFilterArgs,
+        requested_scale: f32,
+        exact_final_target: bool,
+    ) -> Option<BlurredSubregion> {
+        let num_passes = filter.num_passes() as usize;
+        let orig_blur_x = filter.blur_x.to_f32();
+        let orig_blur_y = filter.blur_y.to_f32();
+
+        // Only downscale if the scaled blur remains active (avoids vanishing thin outlines).
+        let (logical_w, logical_h) = if requested_scale < 0.999
+            && source.size.0 >= 4
+            && source.size.1 >= 4
+            && ((orig_blur_x * requested_scale) > 1.0 || (orig_blur_y * requested_scale) > 1.0)
+        {
+            (
+                ((source.size.0 as f32 * requested_scale).round() as u32).clamp(1, source.size.0),
+                ((source.size.1 as f32 * requested_scale).round() as u32).clamp(1, source.size.1),
+            )
+        } else {
+            source.size
+        };
+
+        let scale_x = logical_w as f32 / source.size.0.max(1) as f32;
+        let scale_y = logical_h as f32 / source.size.1.max(1) as f32;
+
+        // Pre-collect active passes so we know which pass is the final one.
+        let mut active_passes: Vec<(bool, f32)> = Vec::with_capacity(num_passes * 2);
+        for _ in 0..num_passes {
+            let full_x = (orig_blur_x * scale_x).min(255.0);
+            if full_x > 1.0 {
+                active_passes.push((true, full_x));
+            }
+            let full_y = (orig_blur_y * scale_y).min(255.0);
+            if full_y > 1.0 {
+                active_passes.push((false, full_y));
+            }
+        }
+
+        if active_passes.is_empty() {
+            return None;
+        }
+
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
+        let max_dim = descriptors.limits.max_texture_dimension_2d;
 
-        let mut flip = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
-        let mut flop = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
+        let bucket_w = bucket_filter_dim(logical_w, max_dim);
+        let bucket_h = bucket_filter_dim(logical_h, max_dim);
+        let needs_exact_final =
+            exact_final_target && (bucket_w != source.size.0 || bucket_h != source.size.1);
+
+        let mut flip = if active_passes.len() > 1 || !needs_exact_final {
+            Some(CommandTarget::new_filter_only(
+                descriptors,
+                texture_pool,
+                wgpu::Extent3d {
+                    width: bucket_w,
+                    height: bucket_h,
+                    depth_or_array_layers: 1,
+                },
+                format,
+                sample_count,
+                RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                draw_encoder,
+            ))
+        } else {
+            None
+        };
+
+        let mut flop = if active_passes.len() > 2 || (active_passes.len() == 2 && !needs_exact_final)
+        {
+            Some(CommandTarget::new_filter_only(
+                descriptors,
+                texture_pool,
+                wgpu::Extent3d {
+                    width: bucket_w,
+                    height: bucket_h,
+                    depth_or_array_layers: 1,
+                },
+                format,
+                sample_count,
+                RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                draw_encoder,
+            ))
+        } else {
+            None
+        };
 
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
 
-        let source_view = source.texture.create_view(&Default::default());
-        let mut first = true;
-        for _ in 0..(filter.num_passes() as usize) {
-            for i in 0..2 {
-                let horizontal = i % 2 == 0;
-                let strength = if horizontal {
-                    filter.blur_x.to_f32()
+        let sub_u_max = logical_w as f32 / bucket_w as f32;
+        let sub_v_max = logical_h as f32 / bucket_h as f32;
+        let subregion_vertices = [
+            FilterVertex {
+                position: [0.0, 0.0],
+                uv: [0.0, 0.0],
+            },
+            FilterVertex {
+                position: [1.0, 0.0],
+                uv: [sub_u_max, 0.0],
+            },
+            FilterVertex {
+                position: [1.0, 1.0],
+                uv: [sub_u_max, sub_v_max],
+            },
+            FilterVertex {
+                position: [0.0, 1.0],
+                uv: [0.0, sub_v_max],
+            },
+        ];
+        staging_belt
+            .write_buffer(
+                draw_encoder,
+                &self.subregion_vertex_buffer,
+                0,
+                self.vertices_size,
+            )
+            .copy_from_slice(bytemuck::cast_slice(&[subregion_vertices]));
+
+        let source_view = source.view;
+        let src_tex_w = source.texture.width() as f32;
+        let src_tex_h = source.texture.height() as f32;
+        let src_uv_min = [
+            (source.point.0 as f32 + 0.5) / src_tex_w,
+            (source.point.1 as f32 + 0.5) / src_tex_h,
+        ];
+        let src_uv_max = [
+            ((source.point.0 + source.size.0) as f32 - 0.5).max(source.point.0 as f32 + 0.5)
+                / src_tex_w,
+            ((source.point.1 + source.size.1) as f32 - 0.5).max(source.point.1 as f32 + 0.5)
+                / src_tex_h,
+        ];
+
+        let sub_uv_min = [0.5 / bucket_w as f32, 0.5 / bucket_h as f32];
+        let sub_uv_max = [
+            (logical_w as f32 - 0.5).max(0.5) / bucket_w as f32,
+            (logical_h as f32 - 0.5).max(0.5) / bucket_h as f32,
+        ];
+
+        let mut exact_final: Option<CommandTarget> = None;
+        let total_passes = active_passes.len();
+
+        for (pass_idx, (horizontal, full_size)) in active_passes.into_iter().enumerate() {
+            let is_first = pass_idx == 0;
+            let is_last = pass_idx + 1 == total_passes;
+
+            let (previous_view, previous_vertices, step_x, step_y, uv_min, uv_max) = if is_first {
+                (
+                    source_view,
+                    self.vertex_buffer.slice(..),
+                    (1.0 / scale_x) / src_tex_w,
+                    (1.0 / scale_y) / src_tex_h,
+                    src_uv_min,
+                    src_uv_max,
+                )
+            } else {
+                let prev = flip
+                    .as_ref()
+                    .expect("Previous blur buffer must exist after first pass");
+                (
+                    prev.color_view(),
+                    self.subregion_vertex_buffer.slice(..),
+                    1.0 / prev.width() as f32,
+                    1.0 / prev.height() as f32,
+                    sub_uv_min,
+                    sub_uv_max,
+                )
+            };
+
+            // See https://fgiesen.wordpress.com/2012/08/01/fast-blurs-2/
+            let radius = (full_size - 1.0) / 2.0;
+            let m = radius.ceil() - 1.0;
+            let alpha = ((radius - m) * 255.0).floor() / 255.0;
+            let last_offset = 1.0 / ((1.0 / alpha) + 1.0);
+            let last_weight = alpha + 1.0;
+
+            let uniform = BlurUniform {
+                direction: if horizontal {
+                    [step_x, 0.0]
                 } else {
-                    filter.blur_y.to_f32()
-                };
-                // Full width of the kernel (left edge to right edge)
-                let full_size = strength.min(255.0);
-                if full_size <= 1.0 {
-                    // A width of 1 or less is a noop (it'd just sample itself and nothing else)
-                    continue;
-                }
+                    [0.0, step_y]
+                },
+                full_size,
+                m,
+                m2: m * 2.0,
+                first_weight: alpha,
+                last_offset,
+                last_weight,
+                uv_min,
+                uv_max,
+            };
+            staging_belt
+                .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
+                .copy_from_slice(bytemuck::cast_slice(&[uniform]));
 
-                let (previous_view, previous_vertices, previous_width, previous_height) = if first {
-                    first = false;
-                    (
-                        &source_view,
-                        self.vertex_buffer.slice(..),
-                        source.texture.width() as f32,
-                        source.texture.height() as f32,
-                    )
-                } else {
-                    (
-                        flip.color_view(),
-                        descriptors
-                            .quad
-                            .vertex_buffer
-                            .slice(descriptors.quad.vertices_filter.clone()),
-                        flip.width() as f32,
-                        flip.height() as f32,
-                    )
-                };
-
-                // See this article for additional information on the fractional blur algorithm, as this
-                // implementation was inspired by it: https://fgiesen.wordpress.com/2012/08/01/fast-blurs-2/
-
-                // This is how much the blur "extends past" the center pixel to either side.
-                let radius = (full_size - 1.0) / 2.0;
-
-                // This is how many simple double-1 weighted pixel pairs we can sample in the center.
-                // Note how we're not using floor() here. This is to guarantee that alpha is not 0 when
-                // radius is a whole number: That would cause the division below to end the universe,
-                // and more importantly, also waste at least one sampling of the texture (the first one).
-                // This way, alpha is 1 instead in those cases (with m being one smaller), and the last
-                // two samplings can be fused into one, at the right place and with the right weight.
-                let m = radius.ceil() - 1.0;
-                // Not the transparency kind. It's almost the fractional part of radius.
-                // If radius is a whole number, however, it's 1 instead of 0.
-                // The rounding is done to imitate the fixed-point calculations in Flash Player,
-                // improving emulation accuracy somewhat.
-                let alpha = ((radius - m) * 255.0).floor() / 255.0;
-
-                // These control how and where the last pair of pixels are to be sampled,
-                // so that the next-to-last will end up with an effective weight of 1.0,
-                // and the last one with a weight of alpha. Note that the offset is relative
-                // to the center of the next-to-last sampled pixel, in the range of 0 to 0.5.
-                let last_offset = 1.0 / ((1.0 / alpha) + 1.0);
-                let last_weight = alpha + 1.0;
-
-                let uniform = BlurUniform {
-                    direction: if horizontal {
-                        [1.0 / previous_width, 0.0]
-                    } else {
-                        [0.0, 1.0 / previous_height]
+            if is_last && needs_exact_final {
+                let final_target = CommandTarget::new_filter_only(
+                    descriptors,
+                    texture_pool,
+                    wgpu::Extent3d {
+                        width: source.size.0,
+                        height: source.size.1,
+                        depth_or_array_layers: 1,
                     },
-                    full_size,
-                    m,
-                    m2: m * 2.0,
-                    first_weight: alpha,
-                    last_offset,
-                    last_weight,
-                };
-                staging_belt
-                    .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
-                    .copy_from_slice(bytemuck::cast_slice(&[uniform]));
-
+                    format,
+                    sample_count,
+                    RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                    draw_encoder,
+                );
                 self.render_with_uniform_buffers(
                     descriptors,
                     draw_encoder,
                     pipeline,
-                    &flop,
+                    &final_target,
                     previous_view,
                     previous_vertices,
+                    source.size,
                 );
-
-                std::mem::swap(&mut flip, &mut flop);
+                exact_final = Some(final_target);
+            } else {
+                let dest = if is_first {
+                    flip.as_ref().expect("flip target must exist")
+                } else {
+                    flop.as_ref().expect("flop target must exist")
+                };
+                self.render_with_uniform_buffers(
+                    descriptors,
+                    draw_encoder,
+                    pipeline,
+                    dest,
+                    previous_view,
+                    previous_vertices,
+                    (logical_w, logical_h),
+                );
+                if !is_first {
+                    std::mem::swap(&mut flip, &mut flop);
+                }
             }
         }
 
-        if first {
-            // Nothing happened, don't return an empty unused texture
-            None
+        if let Some(target) = exact_final {
+            Some(BlurredSubregion {
+                target,
+                logical_size: source.size,
+            })
         } else {
-            Some(flip)
+            flip.map(|target| BlurredSubregion {
+                target,
+                logical_size: (logical_w, logical_h),
+            })
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn render_with_uniform_buffers(
         &self,
         descriptors: &Descriptors,
@@ -299,6 +487,7 @@ impl BlurFilter {
         destination: &CommandTarget,
         source: &TextureView,
         vertices: BufferSlice,
+        viewport: (u32, u32),
     ) {
         let filter_group = descriptors
             .device
@@ -328,6 +517,8 @@ impl BlurFilter {
             color_attachments: &[destination.color_attachments()],
             ..Default::default()
         });
+        render_pass.set_viewport(0.0, 0.0, viewport.0 as f32, viewport.1 as f32, 0.0, 1.0);
+        render_pass.set_scissor_rect(0, 0, viewport.0, viewport.1);
         render_pass.set_pipeline(pipeline);
 
         render_pass.set_bind_group(0, &filter_group, &[]);

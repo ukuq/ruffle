@@ -5,6 +5,7 @@ use crate::backends::{
 use crate::cli::FilesystemAccessMode;
 use crate::cli::GameModePreference;
 use crate::custom_event::RuffleEvent;
+use crate::extension::SharedExtension;
 use crate::gui::{FilePicker, MovieView};
 use crate::preferences::GlobalPreferences;
 use crate::{CALLSTACK, RENDER_INFO, SWF_INFO};
@@ -32,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use url::Url;
@@ -52,6 +54,7 @@ pub struct LaunchOptions {
     pub cache_directory: PathBuf,
     pub filesystem_access_mode: FilesystemAccessMode,
     pub gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
+    pub soft_filter_scale: Option<u8>,
     pub avm2_early_binding_enabled: bool,
     pub avm2_dse_enabled: bool,
 }
@@ -63,7 +66,7 @@ impl From<&GlobalPreferences> for LaunchOptions {
                 parameters: value.cli.parameters().collect(),
                 max_execution_duration: value.cli.max_execution_duration,
                 base: value.cli.base.clone(),
-                quality: value.cli.quality,
+                quality: value.default_quality(),
                 align: value.cli.align,
                 force_align: if value.cli.force_align {
                     Some(true)
@@ -88,7 +91,7 @@ impl From<&GlobalPreferences> for LaunchOptions {
                 cookie: value.cli.cookie.clone(),
                 player_version: value.cli.player_version,
                 player_runtime: value.cli.player_runtime,
-                frame_rate: value.cli.frame_rate,
+                frame_rate: value.default_frame_rate(),
                 dummy_external_interface: if value.cli.dummy_external_interface {
                     Some(true)
                 } else {
@@ -104,17 +107,18 @@ impl From<&GlobalPreferences> for LaunchOptions {
             socket_allowed: HashSet::from_iter(value.cli.socket_allow.iter().cloned()),
             tcp_connections: value.cli.tcp_connections,
             gamepad_button_mapping: HashMap::from_iter(value.cli.gamepad_button.iter().cloned()),
+            soft_filter_scale: value.soft_filter_scale(),
             avm2_early_binding_enabled: !value.cli.disable_avm2_early_binding,
             avm2_dse_enabled: !value.cli.disable_avm2_dse,
         }
     }
 }
 
-fn window_title(content_name: &str, custom_title: Option<&str>) -> String {
+fn window_title(app_name: &str, content_name: &str, custom_title: Option<&str>) -> String {
     let name = custom_title
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(content_name);
-    format!("Ruffle - {name}")
+    format!("{app_name} - {name}")
 }
 
 /// Represents a current Player and any associated state with that player,
@@ -139,6 +143,7 @@ impl ActivePlayer {
         font_database: Rc<fontdb::Database>,
         preferences: GlobalPreferences,
         file_picker: FilePicker,
+        extension: &SharedExtension,
     ) -> Self {
         let player_id = PlayerId::new();
         let mut builder = PlayerBuilder::new();
@@ -209,6 +214,7 @@ impl ActivePlayer {
                     cache_directory: opt.cache_directory.clone(),
                     filesystem_access_mode: opt.filesystem_access_mode,
                     gamepad_button_mapping: opt.gamepad_button_mapping.clone(),
+                    soft_filter_scale: opt.soft_filter_scale,
                     avm2_early_binding_enabled: opt.avm2_early_binding_enabled,
                     avm2_dse_enabled: opt.avm2_dse_enabled,
                 })
@@ -222,7 +228,8 @@ impl ActivePlayer {
         let movie_url = content.initial_swf_url().clone();
         let readable_name = content.name();
         let initial_allow_list = PathAllowList::new(content_descriptor);
-        let navigator = ExternalNavigatorBackend::new(
+        let auto_allow_sockets = Arc::new(AtomicBool::new(false));
+        let mut navigator = ExternalNavigatorBackend::new(
             opt.player
                 .base
                 .to_owned()
@@ -240,8 +247,17 @@ impl ActivePlayer {
                 event_loop.clone(),
                 initial_allow_list,
                 opt.filesystem_access_mode,
+                auto_allow_sockets.clone(),
             ),
         );
+        let hook_result =
+            extension
+                .borrow_mut()
+                .configure_navigator(&movie_url, &opt, &preferences);
+        if let Some(interceptor) = hook_result.request_interceptor {
+            navigator.set_request_interceptor(interceptor);
+        }
+        auto_allow_sockets.store(hook_result.auto_allow_sockets, Ordering::Relaxed);
 
         if cfg!(feature = "external_video") && preferences.openh264_enabled() {
             #[cfg(feature = "external_video")]
@@ -283,6 +299,10 @@ impl ActivePlayer {
             GameModePreference::Off => false,
         };
 
+        ruffle_render_wgpu::set_configured_max_msaa(preferences.max_msaa());
+        descriptors
+            .filters
+            .set_soft_filter_scale_override(opt.soft_filter_scale);
         let renderer = WgpuRenderBackend::new(descriptors, movie_view)
             .map_err(|e| anyhow!(e.to_string()))
             .expect("Couldn't create wgpu rendering backend");
@@ -323,7 +343,7 @@ impl ActivePlayer {
                 DesktopUiBackend::new(
                     window.clone(),
                     event_loop.clone(),
-                    font_database,
+                    font_database.clone(),
                     preferences,
                     file_picker,
                 )
@@ -352,7 +372,12 @@ impl ActivePlayer {
             .with_avm2_dse_enabled(opt.avm2_dse_enabled);
         let player = builder.build();
 
-        window.set_title(&window_title(&readable_name, opt.custom_title.as_deref()));
+        let app_name = extension.borrow().branding().app_name;
+        window.set_title(&window_title(
+            app_name,
+            &readable_name,
+            opt.custom_title.as_deref(),
+        ));
 
         SWF_INFO.with(|i| *i.borrow_mut() = Some(readable_name));
 
@@ -373,57 +398,109 @@ impl ActivePlayer {
 
             player_lock.set_default_font(
                 DefaultFont::Serif,
-                vec![
-                    "Times New Roman".into(),
-                    "Tinos".into(),
-                    "Liberation Serif".into(),
-                    "DejaVu Serif".into(),
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Times New Roman".into(),
+                        "Tinos".into(),
+                        "Liberation Serif".into(),
+                        "DejaVu Serif".into(),
+                        "SimSun".into(),
+                        "NSimSun".into(),
+                        "Noto Serif CJK SC".into(),
+                        "Source Han Serif SC".into(),
+                        "Microsoft YaHei".into(),
+                        "Microsoft JhengHei".into(),
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::Sans,
-                vec![
-                    "Arial".into(),
-                    "Arimo".into(),
-                    "Liberation Sans".into(),
-                    "DejaVu Sans".into(),
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Arial".into(),
+                        "Arimo".into(),
+                        "Liberation Sans".into(),
+                        "DejaVu Sans".into(),
+                        "Microsoft YaHei".into(),
+                        "Microsoft YaHei UI".into(),
+                        "SimHei".into(),
+                        "SimSun".into(),
+                        "Noto Sans CJK SC".into(),
+                        "Source Han Sans SC".into(),
+                        "Noto Sans CJK".into(),
+                        "Source Han Sans".into(),
+                        "Microsoft JhengHei".into(),
+                        "Segoe UI Emoji".into(),
+                        "Segoe UI Symbol".into(),
+                        "Noto Color Emoji".into(),
+                        "Apple Color Emoji".into(),
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::Typewriter,
-                vec![
-                    "Courier New".into(),
-                    "Cousine".into(),
-                    "Liberation Mono".into(),
-                    "DejaVu Sans Mono".into(),
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Courier New".into(),
+                        "Cousine".into(),
+                        "Liberation Mono".into(),
+                        "DejaVu Sans Mono".into(),
+                        "NSimSun".into(),
+                        "SimSun".into(),
+                        "DengXian".into(),
+                        "Noto Sans Mono CJK SC".into(),
+                        "Noto Sans CJK SC".into(),
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::JapaneseGothic,
-                vec![
-                    "ヒラギノ角ゴ Pro W3".into(), // Mac with Japanese environment
-                    "MS UI Gothic".into(),        // Windows
-                    "Noto Sans CJK JP".into(),    // Linux
-                    "Arial Unicode MS".into(),    // Mac fallback
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "ヒラギノ角ゴ Pro W3".into(), // Mac with Japanese environment
+                        "MS UI Gothic".into(),        // Windows
+                        "Noto Sans CJK JP".into(),    // Linux
+                        "Microsoft YaHei".into(),     // Windows Chinese fallback
+                        "SimHei".into(),              // Windows Chinese fallback
+                        "Noto Sans CJK SC".into(),    // Linux Chinese fallback
+                        "Arial Unicode MS".into(),    // Mac fallback
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::JapaneseGothicMono,
-                vec![
-                    "Osaka－等幅".into(),      // Mac with Japanese environment
-                    "MS Gothic".into(),        // Windows
-                    "Noto Sans CJK JP".into(), // Linux
-                    "Arial Unicode MS".into(), // Mac fallback
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "Osaka－等幅".into(),      // Mac with Japanese environment
+                        "MS Gothic".into(),        // Windows
+                        "Noto Sans CJK JP".into(), // Linux
+                        "NSimSun".into(),          // Windows Chinese fallback
+                        "SimSun".into(),           // Windows Chinese fallback
+                        "Noto Sans CJK SC".into(), // Linux Chinese fallback
+                        "Arial Unicode MS".into(), // Mac fallback
+                    ],
+                ),
             );
             player_lock.set_default_font(
                 DefaultFont::JapaneseMincho,
-                vec![
-                    "ヒラギノ明朝 Pro W3".into(), // Mac with Japanese environment
-                    "MS PMincho".into(),          // Windows
-                    "Noto Sans CJK JP".into(),    // Linux
-                    "Arial Unicode MS".into(),    // Mac fallback
-                ],
+                available_default_fonts(
+                    &font_database,
+                    vec![
+                        "ヒラギノ明朝 Pro W3".into(), // Mac with Japanese environment
+                        "MS PMincho".into(),          // Windows
+                        "Noto Sans CJK JP".into(),    // Linux
+                        "SimSun".into(),              // Windows Chinese fallback
+                        "NSimSun".into(),             // Windows Chinese fallback
+                        "Noto Serif CJK SC".into(),   // Linux Chinese fallback
+                        "Noto Sans CJK SC".into(),    // Linux Chinese fallback
+                        "Arial Unicode MS".into(),    // Mac fallback
+                    ],
+                ),
             );
         }
 
@@ -446,6 +523,7 @@ pub struct PlayerController {
     font_database: Rc<fontdb::Database>,
     preferences: GlobalPreferences,
     file_picker: FilePicker,
+    extension: SharedExtension,
 }
 
 impl PlayerController {
@@ -456,6 +534,7 @@ impl PlayerController {
         font_database: fontdb::Database,
         preferences: GlobalPreferences,
         file_picker: FilePicker,
+        extension: SharedExtension,
     ) -> Self {
         Self {
             player: None,
@@ -465,6 +544,7 @@ impl PlayerController {
             font_database: Rc::new(font_database),
             preferences,
             file_picker,
+            extension,
         }
     }
 
@@ -484,11 +564,13 @@ impl PlayerController {
             self.font_database.clone(),
             self.preferences.clone(),
             self.file_picker.clone(),
+            &self.extension,
         ));
     }
 
     pub fn destroy(&mut self) {
         self.player = None;
+        self.extension.borrow_mut().on_movie_closed();
     }
 
     pub fn get(&self) -> Option<MutexGuard<'_, Player>> {
@@ -502,6 +584,10 @@ impl PlayerController {
                     .expect("Player lock must be available"),
             ),
         }
+    }
+
+    pub fn diagnostic_info(&self) -> Option<String> {
+        self.get().map(|player| player.diagnostic_info())
     }
 
     pub fn handle_event(&self, event: PlayerEvent) -> bool {
@@ -523,6 +609,29 @@ impl PlayerController {
         {
             task.0.run();
         }
+    }
+}
+
+fn available_default_fonts(database: &fontdb::Database, candidates: Vec<String>) -> Vec<String> {
+    let available: Vec<_> = candidates
+        .iter()
+        .filter(|name| {
+            database
+                .query(&fontdb::Query {
+                    families: &[fontdb::Family::Name(name.as_str())],
+                    ..fontdb::Query::default()
+                })
+                .is_some()
+        })
+        .cloned()
+        .collect();
+
+    if available.is_empty() {
+        // Preserve the platform's first conventional fallback if fontdb could
+        // not identify any candidate. The UI backend may still know an alias.
+        candidates.into_iter().take(1).collect()
+    } else {
+        available
     }
 }
 
@@ -586,21 +695,24 @@ mod tests {
     #[test]
     fn custom_window_title() {
         assert_eq!(
-            window_title("viewer.swf", Some("Operations Console")),
+            window_title("Ruffle", "viewer.swf", Some("Operations Console")),
             "Ruffle - Operations Console"
         );
     }
 
     #[test]
     fn content_window_title() {
-        assert_eq!(window_title("viewer.swf", None), "Ruffle - viewer.swf");
+        assert_eq!(
+            window_title("Ruffle", "viewer.swf", None),
+            "Ruffle - viewer.swf"
+        );
     }
 
     #[test]
     fn blank_custom_window_title() {
         for name in ["", " \t\n", "\u{2003}"] {
             assert_eq!(
-                window_title("viewer.swf", Some(name)),
+                window_title("Ruffle", "viewer.swf", Some(name)),
                 "Ruffle - viewer.swf"
             );
         }
@@ -610,7 +722,7 @@ mod tests {
     fn custom_window_title_preserves_name() {
         let name = "  Op\u{e9}rations \u{65e5}\u{672c}  ";
         assert_eq!(
-            window_title("viewer.swf", Some(name)),
+            window_title("Ruffle", "viewer.swf", Some(name)),
             format!("Ruffle - {name}")
         );
     }

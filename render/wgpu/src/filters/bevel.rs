@@ -1,7 +1,7 @@
 use crate::backend::RenderTargetMode;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{TexturePool, bucket_filter_dim};
 use crate::descriptors::Descriptors;
-use crate::filters::blur::BlurFilter;
+use crate::filters::blur::{BlurFilter, BlurredSubregion};
 use crate::filters::{
     FilterSource, FilterVertexWithDoubleBlur, VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_DOUBLE_BLUR,
 };
@@ -21,6 +21,7 @@ struct BevelUniform {
     bevel_type: u32,       // 0 outer, 1 inner, 2 full
     knockout: u32,         // a wasteful bool, but we need to be aligned anyway
     composite_source: u32, // undocumented flash feature, another bool
+    blur_uv_bounds: [f32; 4],
 }
 
 pub struct BevelFilter {
@@ -165,32 +166,91 @@ impl BevelFilter {
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
-        let blurred = blur_filter.apply(
+        let blurred = blur_filter.apply_bucketed(
             descriptors,
             texture_pool,
             draw_encoder,
             staging_belt,
             source,
             &filter.inner_blur_filter(),
+            1.0,
         );
-        let blurred_texture = if let Some(blurred) = &blurred {
-            blurred.ensure_cleared(draw_encoder);
-            blurred.color_texture()
-        } else {
-            source.texture
-        };
-        let source_view = source.texture.create_view(&Default::default());
-        let blurred_view = blurred_texture.create_view(&Default::default());
         let distance = filter.distance.to_f32();
         let angle = filter.angle.to_f32();
         let blur_offset = (angle.cos() * distance, angle.sin() * distance);
 
-        let target = CommandTarget::new(
+        let (blurred_view, vertices, blur_uv_bounds) =
+            if let Some(BlurredSubregion {
+                target: blurred_target,
+                logical_size,
+            }) = &blurred
+            {
+                blurred_target.ensure_cleared(draw_encoder);
+                let tex = blurred_target.color_texture();
+                let tex_w = tex.width() as f32;
+                let tex_h = tex.height() as f32;
+                let bw = logical_size.0 as f32;
+                let bh = logical_size.1 as f32;
+                let source_w = source.texture.width() as f32;
+                let source_h = source.texture.height() as f32;
+                let src_left = source.point.0 as f32 / source_w;
+                let src_top = source.point.1 as f32 / source_h;
+                let src_right = (source.point.0 + source.size.0) as f32 / source_w;
+                let src_bottom = (source.point.1 + source.size.1) as f32 / source_h;
+
+                let verts = [
+                    FilterVertexWithDoubleBlur {
+                        position: [0.0, 0.0],
+                        source_uv: [src_left, src_top],
+                        blur_uv_left: [blur_offset.0 / tex_w, blur_offset.1 / tex_h],
+                        blur_uv_right: [-blur_offset.0 / tex_w, -blur_offset.1 / tex_h],
+                    },
+                    FilterVertexWithDoubleBlur {
+                        position: [1.0, 0.0],
+                        source_uv: [src_right, src_top],
+                        blur_uv_left: [(bw + blur_offset.0) / tex_w, blur_offset.1 / tex_h],
+                        blur_uv_right: [(bw - blur_offset.0) / tex_w, -blur_offset.1 / tex_h],
+                    },
+                    FilterVertexWithDoubleBlur {
+                        position: [1.0, 1.0],
+                        source_uv: [src_right, src_bottom],
+                        blur_uv_left: [(bw + blur_offset.0) / tex_w, (bh + blur_offset.1) / tex_h],
+                        blur_uv_right: [(bw - blur_offset.0) / tex_w, (bh - blur_offset.1) / tex_h],
+                    },
+                    FilterVertexWithDoubleBlur {
+                        position: [0.0, 1.0],
+                        source_uv: [src_left, src_bottom],
+                        blur_uv_left: [blur_offset.0 / tex_w, (bh + blur_offset.1) / tex_h],
+                        blur_uv_right: [-blur_offset.0 / tex_w, (bh - blur_offset.1) / tex_h],
+                    },
+                ];
+                let bounds = [0.0, 0.0, bw / tex_w, bh / tex_h];
+                (blurred_target.color_view(), verts, bounds)
+            } else {
+                let source_w = source.texture.width() as f32;
+                let source_h = source.texture.height() as f32;
+                let bounds = [
+                    source.point.0 as f32 / source_w,
+                    source.point.1 as f32 / source_h,
+                    (source.point.0 + source.size.0) as f32 / source_w,
+                    (source.point.1 + source.size.1) as f32 / source_h,
+                ];
+                (
+                    source.view,
+                    source.vertices_with_highlight_and_shadow(blur_offset),
+                    bounds,
+                )
+            };
+
+        let max_dim = descriptors.limits.max_texture_dimension_2d;
+        let bucket_w = bucket_filter_dim(source.size.0, max_dim);
+        let bucket_h = bucket_filter_dim(source.size.1, max_dim);
+        let target = CommandTarget::new_filter_only(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
+                width: bucket_w,
+                height: bucket_h,
                 depth_or_array_layers: 1,
             },
             format,
@@ -231,12 +291,11 @@ impl BevelFilter {
                 },
                 knockout: if filter.is_knockout() { 1 } else { 0 },
                 composite_source: 1,
+                blur_uv_bounds,
             }]));
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[
-                source.vertices_with_highlight_and_shadow(blur_offset)
-            ]));
+            .copy_from_slice(bytemuck::cast_slice(&[vertices]));
         let filter_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -245,7 +304,7 @@ impl BevelFilter {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&source_view),
+                        resource: wgpu::BindingResource::TextureView(source.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -259,7 +318,7 @@ impl BevelFilter {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&blurred_view),
+                        resource: wgpu::BindingResource::TextureView(blurred_view),
                     },
                 ],
             });
@@ -268,6 +327,14 @@ impl BevelFilter {
             color_attachments: &[target.color_attachments()],
             ..Default::default()
         });
+        render_pass.set_viewport(
+            0.0,
+            0.0,
+            source.size.0 as f32,
+            source.size.1 as f32,
+            0.0,
+            1.0,
+        );
         render_pass.set_pipeline(pipeline);
 
         render_pass.set_bind_group(0, &filter_group, &[]);

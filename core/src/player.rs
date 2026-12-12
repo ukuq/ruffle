@@ -339,6 +339,9 @@ pub struct Player {
 
     run_state: RunState,
     needs_render: bool,
+    bitmap_cache_rebuilds_total: u64,
+    bitmap_cache_filtered_rebuilds: u64,
+    bitmap_cache_rebuilds_max_frame: usize,
 
     renderer: Box<dyn RenderBackend>,
     audio: Box<dyn AudioBackend>,
@@ -354,6 +357,8 @@ pub struct Player {
     rng: AvmRng,
 
     gc_arena: Rc<RefCell<GcArena>>,
+    weak_dict_prune_ticks: u32,
+    last_gc_count: usize,
 
     frame_rate: f64,
     forced_frame_rate: bool,
@@ -1005,12 +1010,26 @@ impl Player {
     pub fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.mutate_with_update_context(|context| {
             context.renderer.set_viewport_dimensions(dimensions);
+            context
+                .library
+                .filter_stamp_cache_mut()
+                .update_budget_for_viewport(dimensions.width, dimensions.height);
             context.stage.build_matrices(context);
         });
 
         // Flash Player renders right away when the viewport is resized,
         // without waiting for the next frame.
         self.needs_render = true;
+    }
+
+    pub fn set_cache_policy(&mut self, policy: crate::cache_policy::CachePolicy) {
+        self.mutate_with_update_context(|context| {
+            context.library.set_cache_policy(policy);
+        });
+    }
+
+    pub fn cache_policy(&mut self) -> crate::cache_policy::CachePolicy {
+        self.mutate_with_update_context(|context| context.library.cache_policy())
     }
 
     pub fn set_show_menu(&mut self, show_menu: bool) {
@@ -2045,7 +2064,7 @@ impl Player {
     }
 
     pub fn render(&mut self) {
-        self.render_impl::<true>();
+        self.render_impl::<true>(false);
     }
 
     /// Does everything `render` does, except drawing the frame itself.
@@ -2074,10 +2093,14 @@ impl Player {
             let stage = gc_root.stage;
 
             let mut cache_draws = vec![];
+            let mut bitmap_cache_rebuilds_used = 0;
+            let mut bitmap_cache_filtered_rebuilds = 0;
             let mut render_context = RenderContext {
                 renderer: this.renderer.deref_mut(),
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,
+                bitmap_cache_rebuilds_used: &mut bitmap_cache_rebuilds_used,
+                bitmap_cache_filtered_rebuilds: &mut bitmap_cache_filtered_rebuilds,
                 gc_context,
                 library: &mut gc_root.library,
                 ui: this.ui.deref(),
@@ -2108,6 +2131,15 @@ impl Player {
 
             gc_root.library.sweep_font_caches();
 
+            this.bitmap_cache_rebuilds_total = this
+                .bitmap_cache_rebuilds_total
+                .saturating_add(bitmap_cache_rebuilds_used as u64);
+            this.bitmap_cache_filtered_rebuilds = this
+                .bitmap_cache_filtered_rebuilds
+                .saturating_add(bitmap_cache_filtered_rebuilds);
+            this.bitmap_cache_rebuilds_max_frame = this
+                .bitmap_cache_rebuilds_max_frame
+                .max(bitmap_cache_rebuilds_used);
             (cache_draws, commands)
         });
 
@@ -2154,6 +2186,41 @@ impl Player {
 
     pub fn renderer(&self) -> &dyn RenderBackend {
         &*self.renderer
+    }
+
+    pub fn diagnostic_info(&self) -> String {
+        let (gc_objects, gc_debt_kb) = {
+            let arena = self.gc_arena.borrow();
+            let metrics = arena.metrics();
+            (metrics.total_gc_count(), metrics.allocation_debt() / 1024.0)
+        };
+        let ((stamp_entries, stamp_bytes, stamp_hits, stamp_misses), lib_stats) =
+            self.enter_arena(|_, gc_root, _| {
+                (
+                    gc_root.library.filter_stamp_cache().stats(),
+                    gc_root.library.memory_diagnostic_stats(),
+                )
+            });
+        format!(
+            "{} bitmap_cache_rebuilds_total={} bitmap_cache_filtered_rebuilds={} bitmap_cache_rebuilds_max_frame={} filter_stamp_entries={} filter_stamp_mb={:.1} filter_stamp_hits={} filter_stamp_misses={} gc_objects={} gc_debt_kb={:.1} movie_libraries={} movie_swf_mb={:.1} movie_chars={} movie_live_bitmaps={} movie_live_shapes={} movie_sounds={} avm2_classes={}",
+            self.renderer.diagnostic_info(),
+            self.bitmap_cache_rebuilds_total,
+            self.bitmap_cache_filtered_rebuilds,
+            self.bitmap_cache_rebuilds_max_frame,
+            stamp_entries,
+            stamp_bytes as f64 / (1024.0 * 1024.0),
+            stamp_hits,
+            stamp_misses,
+            gc_objects,
+            gc_debt_kb,
+            lib_stats.movie_libraries,
+            lib_stats.movie_swf_bytes as f64 / (1024.0 * 1024.0),
+            lib_stats.movie_characters,
+            lib_stats.live_bitmap_handles,
+            lib_stats.live_shape_handles,
+            lib_stats.movie_sounds,
+            lib_stats.avm2_class_registry,
+        )
     }
 
     pub fn renderer_mut(&mut self) -> &mut dyn RenderBackend {
@@ -2422,7 +2489,21 @@ impl Player {
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
         // GC
-        self.gc_arena.borrow_mut().collect_debt();
+        let (gc_count_before, gc_count_after) = {
+            let mut arena = self.gc_arena.borrow_mut();
+            let before = arena.metrics().total_gc_count();
+            arena.collect_debt();
+            let after = arena.metrics().total_gc_count();
+            (before, after)
+        };
+        self.weak_dict_prune_ticks = self.weak_dict_prune_ticks.wrapping_add(1);
+        let gc_reclaimed = gc_count_after < gc_count_before || gc_count_after < self.last_gc_count;
+        self.last_gc_count = gc_count_after;
+        if gc_reclaimed || self.weak_dict_prune_ticks.is_multiple_of(60) {
+            self.mutate_with_update_context(|context| {
+                context.avm2.prune_weak_dictionaries(context.gc());
+            });
+        }
 
         rval
     }
@@ -3127,6 +3208,9 @@ impl PlayerBuilder {
                     RunState::Suspended
                 },
                 needs_render: true,
+                bitmap_cache_rebuilds_total: 0,
+                bitmap_cache_filtered_rebuilds: 0,
+                bitmap_cache_rebuilds_max_frame: 0,
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
@@ -3138,7 +3222,21 @@ impl PlayerBuilder {
                 debug_ui: Default::default(),
 
                 // GC data
+                weak_dict_prune_ticks: 0,
+                last_gc_count: 0,
                 gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
+                    // Use tighter incremental pacing than gc-arena's default (sleep=0.5)
+                    // so long-running SWF sessions keep heap growth bounded without
+                    // stop-the-world stalls.
+                    gc_context.metrics().set_pacing(gc_arena::metrics::Pacing {
+                        sleep_factor: 0.25,
+                        min_sleep: 256,
+                        mark_factor: 0.06,
+                        trace_factor: 0.24,
+                        keep_factor: 0.03,
+                        drop_factor: 0.12,
+                        free_factor: 0.18,
+                    });
                     Self::create_gc_root(
                         gc_context,
                         player_version,

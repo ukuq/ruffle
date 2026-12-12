@@ -1,7 +1,12 @@
 use crate::buffer_builder::BufferBuilder;
-use crate::buffer_pool::{BufferPool, TexturePool};
+use crate::buffer_pool::{
+    BufferPool, DEFAULT_EMPTY_LARGE_TEXTURE_IDLE_FRAMES, DEFAULT_SMALL_TEXTURE_IDLE_FRAMES,
+    TexturePool, default_empty_texture_pool_budget, default_offscreen_pool_budget,
+    default_texture_pool_budget,
+};
+use crate::command_encoder::flush_encoder_and_belt;
 use crate::context3d::WgpuContext3D;
-use crate::filters::FilterSource;
+use crate::filters::{FilterOutput, FilterSource};
 use crate::mesh::{CommonGradient, Mesh, PendingDraw};
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
@@ -10,8 +15,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
 use crate::target::{RenderTargetFrame, TextureBufferInfo};
 use crate::utils::{BufferDimensions, run_copy_pipeline};
 use crate::{
-    Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, as_texture,
-    format_list, get_backend_names,
+    Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture,
+    TextureDiagnosticCounters, TextureDiagnosticKind, as_texture, format_list, get_backend_names,
 };
 use image::imageops::FilterType;
 use ruffle_render::backend::{
@@ -31,9 +36,10 @@ use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render::tessellator::ShapeTessellator;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 use swf::Color;
 use tracing::instrument;
 use wgpu::SubmissionIndex;
@@ -79,10 +85,45 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     viewport_scale_factor: f64,
     texture_pool: TexturePool,
     offscreen_texture_pool: TexturePool,
+    empty_texture_pool: TexturePool,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
+    in_flight_submissions: VecDeque<SubmissionIndex>,
     profiler: GpuProfiler,
+    diagnostics: WgpuRenderDiagnostics,
+    texture_diagnostics: Arc<TextureDiagnosticCounters>,
+}
+
+#[derive(Debug, Default)]
+struct WgpuRenderDiagnostics {
+    submitted_frames: u64,
+    cache_entries: u64,
+    registered_bitmaps: u64,
+    registered_bitmap_bytes: u64,
+    updated_textures: u64,
+    updated_texture_bytes: u64,
+    empty_textures: u64,
+    empty_textures_created: u64,
+    empty_texture_bytes: u64,
+    offscreen_renders: u64,
+    offscreen_render_bytes: u64,
+    filters_applied: u64,
+    filter_copy_bytes: u64,
+    pixelbender_shaders: u64,
+    pixelbender_runs: u64,
+    pixelbender_temporary_textures: u64,
+    sync_handles_resolved: u64,
+}
+
+fn rgba_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4)
+}
+
+fn bytes_to_mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
 }
 
 impl WgpuRenderBackend<SwapChainTarget> {
@@ -251,6 +292,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
         let chunk_buffers = ChunkBuffers::new(&descriptors);
         let active_frame = ActiveFrame::new(&descriptors);
+        let texture_diagnostics = Arc::new(TextureDiagnosticCounters::default());
 
         let profiler_settings = GpuProfilerSettings {
             enable_timer_queries: cfg!(feature = "profile-with-tracy"),
@@ -267,6 +309,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         #[cfg(not(feature = "profile-with-tracy"))]
         let profiler = GpuProfiler::new(&descriptors.device, profiler_settings)?;
 
+        let pool_budget = default_texture_pool_budget(target.width(), target.height());
+        let offscreen_budget = default_offscreen_pool_budget(target.width(), target.height());
+        let empty_budget = default_empty_texture_pool_budget(target.width(), target.height());
+        descriptors
+            .filters
+            .update_auto_soft_filter_scale_for_viewport(target.width(), target.height());
+
         Ok(Self {
             descriptors,
             target,
@@ -274,12 +323,16 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             meshes: Vec::new(),
             shape_tessellator: ShapeTessellator::new(),
             viewport_scale_factor: 1.0,
-            texture_pool: TexturePool::new(),
-            offscreen_texture_pool: TexturePool::new(),
+            texture_pool: TexturePool::with_budget(pool_budget),
+            offscreen_texture_pool: TexturePool::with_budget(offscreen_budget),
+            empty_texture_pool: TexturePool::with_budget(empty_budget),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
             active_frame,
+            in_flight_submissions: VecDeque::with_capacity(4),
             profiler,
+            diagnostics: WgpuRenderDiagnostics::default(),
+            texture_diagnostics,
         })
     }
 
@@ -312,7 +365,26 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             ));
         }
 
+        let mut draw_bounds: Vec<[f32; 4]> = Vec::with_capacity(lyon_mesh.draws.len());
+        let mut local_bounds: Option<[f32; 4]> = None;
+
         for draw in lyon_mesh.draws {
+            let mut single_bounds: Option<[f32; 4]> = None;
+            for vertex in &draw.vertices {
+                if !vertex.x.is_finite() || !vertex.y.is_finite() {
+                    continue;
+                }
+                single_bounds = Some(match single_bounds {
+                    Some([min_x, min_y, max_x, max_y]) => [
+                        min_x.min(vertex.x),
+                        min_y.min(vertex.y),
+                        max_x.max(vertex.x),
+                        max_y.max(vertex.y),
+                    ],
+                    None => [vertex.x, vertex.y, vertex.x, vertex.y],
+                });
+            }
+
             let draw_id = draws.len();
             if let Some(draw) = PendingDraw::new(
                 self,
@@ -324,9 +396,41 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 &mut index_buffer,
                 &mut indices_so_far,
             ) {
+                if let Some(b) = single_bounds {
+                    draw_bounds.push(b);
+                    local_bounds = Some(match local_bounds {
+                        Some([min_x, min_y, max_x, max_y]) => [
+                            min_x.min(b[0]),
+                            min_y.min(b[1]),
+                            max_x.max(b[2]),
+                            max_y.max(b[3]),
+                        ],
+                        None => b,
+                    });
+                }
                 draws.push(draw);
             }
         }
+
+        let non_overlapping_fills = if draw_bounds.len() <= 1 {
+            true
+        } else if draw_bounds.len() <= 16 {
+            let mut disjoint = true;
+            'outer: for i in 0..draw_bounds.len() {
+                for j in (i + 1)..draw_bounds.len() {
+                    let a = draw_bounds[i];
+                    let b = draw_bounds[j];
+                    let separated = a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+                    if !separated {
+                        disjoint = false;
+                        break 'outer;
+                    }
+                }
+            }
+            disjoint
+        } else {
+            false
+        };
 
         let uniform_buffer = uniform_buffer.finish(
             &self.descriptors.device,
@@ -353,6 +457,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             draws,
             vertex_buffer,
             index_buffer,
+            local_bounds,
+            non_overlapping_fills,
         }
     }
 
@@ -392,6 +498,16 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.descriptors.device
+    }
+
+    /// Sets the soft-filter blur downscale percentage (`50`, `75`, or `100`)
+    /// used by `GlowFilter` and `DropShadowFilter`, returning the normalized value.
+    pub fn set_soft_filter_scale(&self, percent: u8) -> u8 {
+        self.descriptors.filters.set_soft_filter_scale_percent(percent)
+    }
+
+    pub fn soft_filter_scale(&self) -> u8 {
+        self.descriptors.filters.soft_filter_scale_percent()
     }
 
     pub fn make_queue_sync_handle(
@@ -454,7 +570,16 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         );
 
         self.viewport_scale_factor = dimensions.scale_factor;
-        self.texture_pool = TexturePool::new();
+        let pool_budget = default_texture_pool_budget(width, height);
+        let offscreen_budget = default_offscreen_pool_budget(width, height);
+        let empty_budget = default_empty_texture_pool_budget(width, height);
+        self.texture_pool = TexturePool::with_budget(pool_budget);
+        self.offscreen_texture_pool
+            .set_budget_bytes(offscreen_budget);
+        self.empty_texture_pool.set_budget_bytes(empty_budget);
+        self.descriptors
+            .filters
+            .update_auto_soft_filter_scale_for_viewport(width, height);
     }
 
     fn create_context3d(
@@ -490,6 +615,78 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         result.push(format!("Surface size: {:?}", self.surface.size()));
 
         Cow::Owned(result.join("\n"))
+    }
+
+    fn diagnostic_info(&self) -> Cow<'static, str> {
+        let diagnostics = &self.diagnostics;
+        let texture_diagnostics = self.texture_diagnostics.snapshot();
+        let (tex_buckets, tex_idle_count) = self.texture_pool.idle_counts();
+        let (offscreen_buckets, offscreen_idle_count) = self.offscreen_texture_pool.idle_counts();
+        let (empty_buckets, empty_idle_count) = self.empty_texture_pool.idle_counts();
+        let (offscreen_buf_count, offscreen_buf_bytes) =
+            self.offscreen_buffer_pool.sum_idle_with(|buf| buf.size());
+        let counters = self.descriptors.device.get_internal_counters();
+        let (wgpu_alloc_mb, wgpu_reserved_mb, wgpu_blocks) = self
+            .descriptors
+            .device
+            .generate_allocator_report()
+            .map(|r| {
+                (
+                    bytes_to_mb(r.total_allocated_bytes),
+                    bytes_to_mb(r.total_reserved_bytes),
+                    r.blocks.len(),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0));
+        Cow::Owned(format!(
+            "renderer=wgpu submitted_frames={} cache_entries={} registered_bitmaps={} registered_bitmap_mb={:.1} updated_textures={} updated_texture_mb={:.1} empty_textures={} empty_textures_created={} empty_texture_mb={:.1} offscreen_renders={} offscreen_render_mb={:.1} filters_applied={} filter_copy_mb={:.1} pixelbender_shaders={} pixelbender_runs={} pixelbender_temporary_textures={} sync_handles_resolved={} live_registered_bitmaps={} live_registered_bitmap_mb={:.1} live_empty_textures={} live_empty_texture_mb={:.1} live_pixelbender_temporary_textures={} live_pixelbender_temporary_mb={:.1} texture_pool_idle_mb={:.1} texture_pool_idle_count={} texture_pool_buckets={} offscreen_pool_idle_mb={:.1} offscreen_pool_idle_count={} offscreen_pool_buckets={} empty_pool_idle_mb={:.1} empty_pool_idle_count={} empty_pool_buckets={} texture_pool_budget_mb={:.1} offscreen_buf_idle_count={} offscreen_buf_idle_mb={:.1} wgpu_hal_tex={} wgpu_hal_views={} wgpu_hal_bufs={} wgpu_hal_bgs={} wgpu_hal_pipes={} wgpu_hal_tex_mb={:.1} wgpu_hal_buf_mb={:.1} wgpu_hal_mem_allocs={} wgpu_alloc_mb={:.1} wgpu_reserved_mb={:.1} wgpu_blocks={}",
+            diagnostics.submitted_frames,
+            diagnostics.cache_entries,
+            diagnostics.registered_bitmaps,
+            bytes_to_mb(diagnostics.registered_bitmap_bytes),
+            diagnostics.updated_textures,
+            bytes_to_mb(diagnostics.updated_texture_bytes),
+            diagnostics.empty_textures,
+            diagnostics.empty_textures_created,
+            bytes_to_mb(diagnostics.empty_texture_bytes),
+            diagnostics.offscreen_renders,
+            bytes_to_mb(diagnostics.offscreen_render_bytes),
+            diagnostics.filters_applied,
+            bytes_to_mb(diagnostics.filter_copy_bytes),
+            diagnostics.pixelbender_shaders,
+            diagnostics.pixelbender_runs,
+            diagnostics.pixelbender_temporary_textures,
+            diagnostics.sync_handles_resolved,
+            texture_diagnostics.live_registered_bitmaps,
+            bytes_to_mb(texture_diagnostics.live_registered_bitmap_bytes),
+            texture_diagnostics.live_empty_textures,
+            bytes_to_mb(texture_diagnostics.live_empty_texture_bytes),
+            texture_diagnostics.live_pixelbender_temporaries,
+            bytes_to_mb(texture_diagnostics.live_pixelbender_temporary_bytes),
+            bytes_to_mb(self.texture_pool.total_idle_bytes()),
+            tex_idle_count,
+            tex_buckets,
+            bytes_to_mb(self.offscreen_texture_pool.total_idle_bytes()),
+            offscreen_idle_count,
+            offscreen_buckets,
+            bytes_to_mb(self.empty_texture_pool.total_idle_bytes()),
+            empty_idle_count,
+            empty_buckets,
+            bytes_to_mb(self.texture_pool.budget_bytes()),
+            offscreen_buf_count,
+            bytes_to_mb(offscreen_buf_bytes),
+            counters.hal.textures.read(),
+            counters.hal.texture_views.read(),
+            counters.hal.buffers.read(),
+            counters.hal.bind_groups.read(),
+            counters.hal.render_pipelines.read(),
+            bytes_to_mb(counters.hal.texture_memory.read().max(0) as u64),
+            bytes_to_mb(counters.hal.buffer_memory.read().max(0) as u64),
+            counters.hal.memory_allocations.read(),
+            wgpu_alloc_mb,
+            wgpu_reserved_mb,
+            wgpu_blocks,
+        ))
     }
 
     fn name(&self) -> &'static str {
@@ -551,6 +748,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
+        let cache_entry_count = cache_entries.len() as u64;
         let Some(frame_output) = self.target.get_next_texture() else {
             // Attempt to recreate the swap chain in this case.
             self.target.resize(
@@ -561,26 +759,35 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return;
         };
 
+        self.diagnostics.submitted_frames = self.diagnostics.submitted_frames.saturating_add(1);
+        self.diagnostics.cache_entries = self
+            .diagnostics
+            .cache_entries
+            .saturating_add(cache_entry_count);
+
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
-            let surface = Surface::new(
-                &self.descriptors,
-                self.surface.quality(),
-                texture.texture.width(),
-                texture.texture.height(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
+            let tex_w = texture.texture.width();
+            let tex_h = texture.texture.height();
+            let logical_w = entry.size.0.clamp(1, tex_w);
+            let logical_h = entry.size.1.clamp(1, tex_h);
+            let clear_color = wgpu::Color {
+                r: f64::from(entry.clear.r) / 255.0,
+                g: f64::from(entry.clear.g) / 255.0,
+                b: f64::from(entry.clear.b) / 255.0,
+                a: f64::from(entry.clear.a) / 255.0,
+            };
+
             if entry.filters.is_empty() {
+                let surface = Surface::new(
+                    &self.descriptors,
+                    self.surface.quality(),
+                    tex_w,
+                    tex_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
                 surface.draw_commands(
-                    RenderTargetMode::ExistingWithColor(
-                        texture.texture.clone(),
-                        wgpu::Color {
-                            r: f64::from(entry.clear.r) / 255.0,
-                            g: f64::from(entry.clear.g) / 255.0,
-                            b: f64::from(entry.clear.b) / 255.0,
-                            a: f64::from(entry.clear.a) / 255.0,
-                        },
-                    ),
+                    RenderTargetMode::ExistingWithColor(texture.texture.clone(), clear_color),
                     &self.descriptors,
                     &self.meshes,
                     entry.commands,
@@ -593,23 +800,23 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     &mut self.offscreen_texture_pool,
                 );
             } else {
+                // Draw directly into the already-bucketed CAB texture first so
+                // MSAA / stencil scratch targets stay bucketed and never spawn
+                // hundreds of exact-size offscreen pool buckets. All filters
+                // read strictly within `FilterSource.size = (logical_w, logical_h)`
+                // and write into bucketed scratch targets.
+                let surface = Surface::new(
+                    &self.descriptors,
+                    self.surface.quality(),
+                    tex_w,
+                    tex_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
                 let mut scope = self
                     .profiler
                     .scope("Filters", &mut self.active_frame.command_encoder);
-                // We're relying on there being no impotent filters here,
-                // so that we can safely start by using the actual CAB texture.
-                // It's guaranteed that at least one filter would have used it and moved the target to something else,
-                // letting us safely copy back to it later.
                 let mut target = surface.draw_commands(
-                    RenderTargetMode::ExistingWithColor(
-                        texture.texture.clone(),
-                        wgpu::Color {
-                            r: f64::from(entry.clear.r) / 255.0,
-                            g: f64::from(entry.clear.g) / 255.0,
-                            b: f64::from(entry.clear.b) / 255.0,
-                            a: f64::from(entry.clear.a) / 255.0,
-                        },
-                    ),
+                    RenderTargetMode::ExistingWithColor(texture.texture.clone(), clear_color),
                     &self.descriptors,
                     &self.meshes,
                     entry.commands,
@@ -619,29 +826,73 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     LayerRef::None,
                     &mut self.offscreen_texture_pool,
                 );
+                target.ensure_cleared(&mut scope);
+                let mut current_logical_size = (logical_w, logical_h);
                 for filter in entry.filters {
-                    target = self.descriptors.filters.apply(
+                    let output = self.descriptors.filters.apply(
                         &self.descriptors,
                         &mut scope.scope(filter.name()),
                         &mut self.offscreen_texture_pool,
                         &mut self.active_frame.staging_belt,
-                        FilterSource::for_entire_texture(target.color_texture()),
+                        FilterSource {
+                            texture: target.color_texture(),
+                            view: target.color_view(),
+                            point: (0, 0),
+                            size: current_logical_size,
+                        },
                         filter,
                     );
+                    target = output.target;
+                    current_logical_size = output.logical_size;
                 }
-                run_copy_pipeline(
-                    &self.descriptors,
-                    texture.texture.format(),
-                    &texture.texture.create_view(&Default::default()),
-                    target.color_view(),
-                    target.color_texture().sample_count(),
-                    &mut scope.scope("Copy filtered to CAB"),
+                let src_tex = target.color_texture();
+                let (copy_w, copy_h) = (
+                    current_logical_size.0.min(logical_w),
+                    current_logical_size.1.min(logical_h),
                 );
+                if src_tex.sample_count() == 1 && src_tex.format() == texture.texture.format() {
+                    scope.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: src_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: copy_w,
+                            height: copy_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                } else {
+                    run_copy_pipeline(
+                        &self.descriptors,
+                        texture.texture.format(),
+                        &texture.view,
+                        target.color_view(),
+                        src_tex.sample_count(),
+                        &mut scope.scope("Copy filtered to CAB"),
+                    );
+                }
             }
             // Periodically flush GPU work to prevent OOM when many cache entries
             // accumulate (e.g. when a large container's cacheAsBitmap is skipped
             // but its hundreds of children each have their own bitmap caches).
-            self.active_frame.maybe_flush(&self.descriptors);
+            if !self
+                .active_frame
+                .maybe_pressure_poll(&self.descriptors, &mut self.offscreen_texture_pool)
+                && !self
+                    .active_frame
+                    .maybe_pressure_poll(&self.descriptors, &mut self.empty_texture_pool)
+            {
+                self.active_frame.maybe_flush(&self.descriptors);
+            }
         }
 
         self.surface.draw_commands_and_copy_to(
@@ -667,9 +918,29 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             .resolve_queries(&mut self.active_frame.command_encoder);
         self.active_frame.staging_belt.finish();
 
-        self.active_frame
+        let submission = self
+            .active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
-        self.offscreen_texture_pool = TexturePool::new();
+        // Bound GPU work to at most 2 frames in flight so dropped transient
+        // textures from burst frames retire promptly instead of piling up
+        // hundreds of MiB inside wgpu's deferred-destruction queue.
+        self.in_flight_submissions.push_back(submission);
+        if self.in_flight_submissions.len() > 2
+            && let Some(oldest) = self.in_flight_submissions.pop_front()
+        {
+            let _ = self.descriptors.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(oldest),
+                timeout: Some(Duration::from_millis(8)),
+            });
+        } else {
+            let _ = self.descriptors.device.poll(wgpu::PollType::Poll);
+        }
+        self.offscreen_texture_pool.end_frame();
+        self.empty_texture_pool.end_frame_with_ttls(
+            DEFAULT_SMALL_TEXTURE_IDLE_FRAMES,
+            DEFAULT_EMPTY_LARGE_TEXTURE_IDLE_FRAMES,
+        );
+        self.texture_pool.end_frame();
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
@@ -688,6 +959,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             height: bitmap.height(),
             depth_or_array_layers: 1,
         };
+        self.diagnostics.registered_bitmaps = self.diagnostics.registered_bitmaps.saturating_add(1);
+        self.diagnostics.registered_bitmap_bytes = self
+            .diagnostics
+            .registered_bitmap_bytes
+            .saturating_add(rgba_bytes(extent.width, extent.height));
 
         let texture_label = create_debug_label!("Bitmap");
         let texture = self
@@ -723,15 +999,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             extent,
         );
 
-        let handle = BitmapHandle(Arc::new(Texture {
-            view: texture.create_view(&Default::default()),
+        let handle = BitmapHandle(Arc::new(Texture::new_with_diagnostic(
             texture,
-            repeating_linear: Default::default(),
-            repeating_nearest: Default::default(),
-            clamped_linear: Default::default(),
-            clamped_nearest: Default::default(),
-            copy_count: Cell::new(0),
-        }));
+            &self.texture_diagnostics,
+            TextureDiagnosticKind::RegisteredBitmap,
+            rgba_bytes(extent.width, extent.height),
+        )));
 
         Ok(handle)
     }
@@ -763,6 +1036,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             height: region.height(),
             depth_or_array_layers: 1,
         };
+        self.diagnostics.updated_textures = self.diagnostics.updated_textures.saturating_add(1);
+        self.diagnostics.updated_texture_bytes = self
+            .diagnostics
+            .updated_texture_bytes
+            .saturating_add(rgba_bytes(extent.width, extent.height));
 
         self.active_frame.submit_direct(&self.descriptors);
         self.descriptors.queue.write_texture(
@@ -798,6 +1076,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
         let texture = as_texture(&handle);
+        self.diagnostics.offscreen_renders = self.diagnostics.offscreen_renders.saturating_add(1);
+        self.diagnostics.offscreen_render_bytes = self
+            .diagnostics
+            .offscreen_render_bytes
+            .saturating_add(rgba_bytes(
+                texture.texture.width(),
+                texture.texture.height(),
+            ));
 
         let extent = wgpu::Extent3d {
             width: texture.texture.width(),
@@ -838,7 +1124,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             &mut self.offscreen_texture_pool,
         );
 
-        self.active_frame.maybe_flush(&self.descriptors);
+        if !self
+            .active_frame
+            .maybe_pressure_poll(&self.descriptors, &mut self.offscreen_texture_pool)
+        {
+            self.active_frame.maybe_flush(&self.descriptors);
+        }
         Some(self.make_queue_sync_handle(target, None, handle, bounds))
     }
 
@@ -887,13 +1178,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             buffer: None,
         };
 
-        let applied_filter = self.descriptors.filters.apply(
+        let FilterOutput {
+            target: applied_filter,
+            logical_size: (applied_w, applied_h),
+        } = self.descriptors.filters.apply(
             &self.descriptors,
             &mut self.active_frame.command_encoder,
             &mut self.offscreen_texture_pool,
             &mut self.active_frame.staging_belt,
             FilterSource {
                 texture: &source_texture.texture,
+                view: &source_texture.view,
                 point: source_point,
                 size: source_size,
             },
@@ -908,8 +1203,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let final_dest_x = dest_x.max(0) as u32;
         let final_dest_y = dest_y.max(0) as u32;
 
-        let available_width = applied_filter.width().saturating_sub(src_offset_x);
-        let available_height = applied_filter.height().saturating_sub(src_offset_y);
+        let available_width = applied_w.saturating_sub(src_offset_x);
+        let available_height = applied_h.saturating_sub(src_offset_y);
         let dest_available_width = dest_texture.texture.width().saturating_sub(final_dest_x);
         let dest_available_height = dest_texture.texture.height().saturating_sub(final_dest_y);
 
@@ -919,6 +1214,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         if copy_width == 0 || copy_height == 0 {
             return None;
         }
+
+        self.diagnostics.filters_applied = self.diagnostics.filters_applied.saturating_add(1);
+        self.diagnostics.filter_copy_bytes = self
+            .diagnostics
+            .filter_copy_bytes
+            .saturating_add(rgba_bytes(copy_width, copy_height));
 
         self.active_frame.command_encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
@@ -948,7 +1249,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             },
         );
 
-        self.active_frame.maybe_flush(&self.descriptors);
+        if !self
+            .active_frame
+            .maybe_pressure_poll(&self.descriptors, &mut self.offscreen_texture_pool)
+        {
+            self.active_frame.maybe_flush(&self.descriptors);
+        }
         Some(self.make_queue_sync_handle(target, None, destination, copy_area))
     }
 
@@ -956,7 +1262,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         &mut self,
         shader: PixelBenderShader,
     ) -> Result<PixelBenderShaderHandle, BitmapError> {
-        self.compile_pixelbender_shader_impl(shader)
+        let shader = self.compile_pixelbender_shader_impl(shader)?;
+        self.diagnostics.pixelbender_shaders =
+            self.diagnostics.pixelbender_shaders.saturating_add(1);
+        Ok(shader)
     }
 
     fn run_pixelbender_shader(
@@ -965,6 +1274,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         arguments: &[PixelBenderShaderArgument],
         target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, BitmapError> {
+        self.diagnostics.pixelbender_runs = self.diagnostics.pixelbender_runs.saturating_add(1);
         let output_channels = shader
             .0
             .parsed_shader()
@@ -977,6 +1287,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let target_handle = match target {
             PixelBenderTarget::Bitmap(handle) => handle.clone(),
             PixelBenderTarget::Bytes { width, height } => {
+                self.diagnostics.pixelbender_temporary_textures = self
+                    .diagnostics
+                    .pixelbender_temporary_textures
+                    .saturating_add(1);
                 let extent = wgpu::Extent3d {
                     width: *width,
                     height: *height,
@@ -1001,15 +1315,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::COPY_SRC,
                     });
-                BitmapHandle(Arc::new(Texture {
-                    view: texture.create_view(&Default::default()),
+                BitmapHandle(Arc::new(Texture::new_with_diagnostic(
                     texture,
-                    repeating_linear: Default::default(),
-                    repeating_nearest: Default::default(),
-                    clamped_linear: Default::default(),
-                    clamped_nearest: Default::default(),
-                    copy_count: Cell::new(0),
-                }))
+                    &self.texture_diagnostics,
+                    TextureDiagnosticKind::PixelBenderTemporary,
+                    rgba_bytes(extent.width, extent.height),
+                )))
             }
         };
 
@@ -1067,7 +1378,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             }),
             1,
             // When running a standalone shader, we always process the entire image
-            &FilterSource::for_entire_texture(&target_texture.texture),
+            &FilterSource::for_entire_texture(&target_texture.texture, &target_texture.view),
         )?;
 
         let index = Some(self.active_frame.submit_for_target(
@@ -1135,33 +1446,32 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             height,
             depth_or_array_layers: 1,
         };
+        let bytes = rgba_bytes(width, height);
+        self.diagnostics.empty_textures = self.diagnostics.empty_textures.saturating_add(1);
+        self.diagnostics.empty_texture_bytes =
+            self.diagnostics.empty_texture_bytes.saturating_add(bytes);
 
-        let texture_label = create_debug_label!("Bitmap");
-        let texture = self
-            .descriptors
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: texture_label.as_deref(),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC,
-            });
-        Ok(BitmapHandle(Arc::new(Texture {
-            view: texture.create_view(&Default::default()),
-            texture,
-            repeating_linear: Default::default(),
-            repeating_nearest: Default::default(),
-            clamped_linear: Default::default(),
-            clamped_nearest: Default::default(),
-            copy_count: Cell::new(0),
-        })))
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC;
+        let (entry, created_new) = self.empty_texture_pool.get_texture_with_created_flag(
+            &self.descriptors,
+            extent,
+            usage,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+        );
+        if created_new {
+            self.diagnostics.empty_textures_created =
+                self.diagnostics.empty_textures_created.saturating_add(1);
+        }
+        Ok(BitmapHandle(Arc::new(Texture::new_pooled_with_diagnostic(
+            entry,
+            &self.texture_diagnostics,
+            TextureDiagnosticKind::EmptyTexture,
+            bytes,
+        ))))
     }
 
     fn resolve_sync_handle(
@@ -1169,6 +1479,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         handle: Box<dyn SyncHandle>,
         with_rgba: RgbaBufRead,
     ) -> Result<(), ruffle_render::error::Error> {
+        self.diagnostics.sync_handles_resolved =
+            self.diagnostics.sync_handles_resolved.saturating_add(1);
         let handle = Box::<dyn Any>::downcast::<QueueSyncHandle>(handle).unwrap();
         handle.capture(with_rgba, &mut self.active_frame);
         Ok(())
@@ -1180,6 +1492,17 @@ pub async fn request_adapter_and_device(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'static>>,
     power_preference: wgpu::PowerPreference,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), Error> {
+    request_adapter_and_device_with_memory_hints(backend, instance, surface, power_preference, None)
+        .await
+}
+
+pub async fn request_adapter_and_device_with_memory_hints(
+    backend: wgpu::Backends,
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'static>>,
+    power_preference: wgpu::PowerPreference,
+    memory_hints_override: Option<wgpu::MemoryHints>,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), Error> {
     let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference,
@@ -1198,13 +1521,14 @@ pub async fn request_adapter_and_device(
             }
         })?;
 
-    let (device, queue) = request_device(&adapter).await?;
+    let (device, queue) = request_device(&adapter, memory_hints_override).await?;
     Ok((adapter, device, queue))
 }
 
 // We try to request the highest limits we can get away with
 async fn request_device(
     adapter: &wgpu::Adapter,
+    memory_hints_override: Option<wgpu::MemoryHints>,
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
     // We start off with the lowest limits we actually need - basically GL-ES 3.0
     let mut limits = wgpu::Limits::downlevel_webgl2_defaults();
@@ -1227,16 +1551,41 @@ async fn request_device(
 
     features |= optional_features & adapter.features();
 
+    let memory_hints = resolve_memory_hints(memory_hints_override);
+    tracing::info!("GPU memory policy: hints={memory_hints:?}");
+
     adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: features,
             required_limits: limits,
-            memory_hints: Default::default(),
+            memory_hints,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })
         .await
+}
+
+fn default_compact_memory_hints() -> wgpu::MemoryHints {
+    wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
+    }
+}
+
+fn resolve_memory_hints(override_hint: Option<wgpu::MemoryHints>) -> wgpu::MemoryHints {
+    if let Ok(raw) = std::env::var("RUFFLE_GPU_MEMORY_HINTS") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "performance" => return wgpu::MemoryHints::Performance,
+            "memory" | "memory_usage" | "memoryusage" => return wgpu::MemoryHints::MemoryUsage,
+            "compact" | "manual" => return default_compact_memory_hints(),
+            other => {
+                tracing::warn!(
+                    "Ignoring unknown RUFFLE_GPU_MEMORY_HINTS={other:?} (expected performance, memory, or compact)"
+                );
+            }
+        }
+    }
+    override_hint.unwrap_or_else(default_compact_memory_hints)
 }
 
 /// Determines how we choose our frame buffer
@@ -1333,5 +1682,32 @@ impl ActiveFrame {
         if self.draws_since_flush > Self::MAX_DRAWS_PER_FLUSH {
             self.submit_direct(descriptors);
         }
+    }
+
+    /// Flushes the current command encoder and performs a non-blocking device
+    /// poll when cumulative scratch texture allocations reach the pressure threshold.
+    pub fn maybe_pressure_poll(
+        &mut self,
+        descriptors: &Descriptors,
+        texture_pool: &mut TexturePool,
+    ) -> bool {
+        if !texture_pool.should_pressure_poll() {
+            return false;
+        }
+        let allocated_mb =
+            texture_pool.allocated_bytes_since_pressure_poll() as f64 / (1024.0 * 1024.0);
+        tracing::debug!(
+            "Scratch texture pressure poll: {:.1} MiB allocated since last poll",
+            allocated_mb
+        );
+        self.draws_since_flush = 0;
+        flush_encoder_and_belt(
+            descriptors,
+            &mut self.command_encoder,
+            &mut self.staging_belt,
+            true,
+        );
+        texture_pool.reset_pressure_bytes();
+        true
     }
 }

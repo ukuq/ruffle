@@ -8,7 +8,7 @@ mod picker;
 mod theme;
 mod widgets;
 
-pub use controller::GuiController;
+pub use controller::{GuiController, load_system_fonts};
 pub use dialogs::DialogDescriptor;
 pub use locale::LocalizableText;
 pub use locale::available_languages;
@@ -18,9 +18,11 @@ pub use locale::text_with_args;
 pub use movie::MovieView;
 pub use picker::FilePicker;
 use ruffle_frontend_utils::content::ContentDescriptor;
+use ruffle_render_wgpu::descriptors::Descriptors;
 pub use theme::ThemePreference;
 
 use crate::custom_event::RuffleEvent;
+use crate::extension::SharedExtension;
 use crate::gui::context_menu::ContextMenu;
 use crate::player::LaunchOptions;
 use crate::preferences::GlobalPreferences;
@@ -30,7 +32,7 @@ use menu_bar::MenuBar;
 use rfd::AsyncFileDialog;
 use ruffle_core::debug_ui::Message as DebugMessage;
 use ruffle_core::{Player, PlayerEvent};
-use std::sync::{MutexGuard, Weak};
+use std::sync::{Arc, MutexGuard, Weak};
 use std::{fs, mem};
 use winit::event_loop::EventLoopProxy;
 
@@ -57,6 +59,8 @@ impl RuffleGui {
         default_content: Option<ContentDescriptor>,
         default_launch_options: LaunchOptions,
         preferences: GlobalPreferences,
+        descriptors: Arc<Descriptors>,
+        extension: SharedExtension,
     ) -> Self {
         Self {
             was_suspended_before_debug: false,
@@ -68,11 +72,13 @@ impl RuffleGui {
                 default_content,
                 window,
                 event_loop.clone(),
+                descriptors,
             ),
             menu_bar: MenuBar::new(
                 event_loop.clone(),
                 default_launch_options,
                 preferences.clone(),
+                extension,
             ),
 
             event_loop,

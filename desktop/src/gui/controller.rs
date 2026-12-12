@@ -2,7 +2,8 @@ use super::dialogs::export_bundle_dialog::ExportBundleDialogConfiguration;
 use super::{DialogDescriptor, FilePicker};
 use crate::backends::DesktopUiBackend;
 use crate::custom_event::RuffleEvent;
-use crate::gui::movie::{MovieView, MovieViewRenderer};
+use crate::extension::SharedExtension;
+use crate::gui::movie::{MovieView, MovieViewRenderer, get_movie_view_layout};
 use crate::gui::theme::ThemeController;
 use crate::gui::{MENU_HEIGHT, RuffleGui};
 use crate::player::{LaunchOptions, PlayerController};
@@ -14,7 +15,7 @@ use ruffle_core::events::{ImeCursorArea, ImePurpose};
 use ruffle_core::{Player, PlayerEvent};
 use ruffle_frontend_utils::content::ContentDescriptor;
 use ruffle_render_wgpu::backend::{
-    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device,
+    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device_with_memory_hints,
 };
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::utils::{format_list, get_backend_names};
@@ -42,12 +43,14 @@ pub struct GuiController {
     surface: wgpu::Surface<'static>,
     surface_format: wgpu::TextureFormat,
     movie_view_renderer: Arc<MovieViewRenderer>,
+    movie_viewport_size: PhysicalSize<u32>,
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
     size: PhysicalSize<u32>,
     /// If this is set, we should not render the main menu.
     no_gui: bool,
     theme_controller: ThemeController,
+    metrics_overlay_text: String,
     #[cfg(feature = "tracy_images")]
     tracy_frame_captures: crate::tracy::FrameCapturesHolder,
 }
@@ -60,17 +63,21 @@ impl GuiController {
         font_database: &Database,
         initial_movie_url: Option<Url>,
         no_gui: bool,
+        extension: SharedExtension,
     ) -> anyhow::Result<Self> {
+        ruffle_render_wgpu::set_configured_max_msaa(preferences.max_msaa());
         let (instance, backend) =
             select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
         let surface = instance.create_surface(window.clone())?;
-        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
-            backend,
-            &instance,
-            Some(&surface),
-            preferences.graphics_power_preference().into(),
-        ))
-        .map_err(|e| anyhow!(e.to_string()))?;
+        let (adapter, device, queue) =
+            futures::executor::block_on(request_adapter_and_device_with_memory_hints(
+                backend,
+                &instance,
+                Some(&surface),
+                preferences.graphics_power_preference().into(),
+                Some(preferences.gpu_memory_hints().into()),
+            ))
+            .map_err(|e| anyhow!(e.to_string()))?;
         let adapter_info = adapter.get_info();
         tracing::info!(
             "Using graphics API {} on {} (type: {:?})",
@@ -132,12 +139,18 @@ impl GuiController {
         );
         egui_winit.set_max_texture_side(descriptors.limits.max_texture_dimension_2d as usize);
 
+        let show_menu = window.fullscreen().is_none() && !no_gui;
+        let movie_viewport_size =
+            default_movie_viewport_size(size, show_menu, window.scale_factor());
         let movie_view_renderer = Arc::new(MovieViewRenderer::new(
             &descriptors.device,
             surface_format,
-            window.fullscreen().is_none() && !no_gui,
+            show_menu,
+            size.width,
             size.height,
             window.scale_factor(),
+            movie_viewport_size.width,
+            movie_viewport_size.height,
         ));
         let egui_renderer = egui_wgpu::Renderer::new(
             &descriptors.device,
@@ -150,6 +163,9 @@ impl GuiController {
             },
         );
         let descriptors = Arc::new(descriptors);
+        descriptors
+            .filters
+            .set_soft_filter_scale_override(preferences.soft_filter_scale());
         let gui = RuffleGui::new(
             Arc::downgrade(&window),
             event_loop,
@@ -159,6 +175,8 @@ impl GuiController {
             }),
             LaunchOptions::from(&preferences),
             preferences.clone(),
+            descriptors.clone(),
+            extension,
         );
         let system_fonts = load_system_fonts(font_database, preferences.language());
         egui_winit.egui_ctx().set_fonts(system_fonts);
@@ -179,9 +197,11 @@ impl GuiController {
             surface,
             surface_format,
             movie_view_renderer,
+            movie_viewport_size,
             size,
             no_gui,
             theme_controller,
+            metrics_overlay_text: String::new(),
             #[cfg(feature = "tracy_images")]
             tracy_frame_captures,
         })
@@ -225,11 +245,33 @@ impl GuiController {
                 view_formats: Default::default(),
             },
         );
-        self.movie_view_renderer.update_resolution(
-            &self.descriptors,
-            self.window.fullscreen().is_none() && !self.no_gui,
+        self.update_movie_layout();
+    }
+
+    fn show_menu(&self) -> bool {
+        self.window.fullscreen().is_none() && !self.no_gui
+    }
+
+    fn movie_view_layout(&self) -> crate::gui::movie::MovieViewLayout {
+        get_movie_view_layout(
+            self.show_menu(),
+            self.size.width,
             self.size.height,
             self.window.scale_factor(),
+            self.movie_viewport_size.width,
+            self.movie_viewport_size.height,
+        )
+    }
+
+    fn update_movie_layout(&self) {
+        self.movie_view_renderer.update_resolution(
+            &self.descriptors,
+            self.show_menu(),
+            self.size.width,
+            self.size.height,
+            self.window.scale_factor(),
+            self.movie_viewport_size.width,
+            self.movie_viewport_size.height,
         );
     }
 
@@ -265,6 +307,7 @@ impl GuiController {
     }
 
     pub fn close_movie(&mut self, player: &mut PlayerController) {
+        self.metrics_overlay_text.clear();
         player.destroy();
         self.gui.on_player_destroyed();
     }
@@ -278,11 +321,14 @@ impl GuiController {
         tracing::info!("Opening {}", content_descriptor.describe());
 
         self.close_movie(player);
+        self.movie_viewport_size =
+            default_movie_viewport_size(self.size, self.show_menu(), self.window.scale_factor());
+        self.update_movie_layout();
         let movie_view = MovieView::new(
             self.movie_view_renderer.clone(),
             &self.descriptors.device,
-            self.size.width,
-            self.size.height,
+            self.movie_viewport_size.width,
+            self.movie_viewport_size.height,
             #[cfg(feature = "tracy_images")]
             self.tracy_frame_captures.clone(),
         );
@@ -304,15 +350,71 @@ impl GuiController {
         }
     }
 
+    pub fn set_movie_viewport_size(&mut self, size: PhysicalSize<u32>) {
+        let size = PhysicalSize::new(size.width.max(1), size.height.max(1));
+        if self.movie_viewport_size != size {
+            self.movie_viewport_size = size;
+            self.update_movie_layout();
+        }
+    }
+
+    /// Computes the physical pixel size of the aspect-fitted movie area inside
+    /// the current host window (used for native 2K/4K vector rendering).
+    pub fn movie_draw_physical_size(
+        &self,
+        window_size: PhysicalSize<u32>,
+        movie_width: u32,
+        movie_height: u32,
+    ) -> PhysicalSize<u32> {
+        let layout = get_movie_view_layout(
+            self.show_menu(),
+            window_size.width,
+            window_size.height,
+            self.window.scale_factor(),
+            movie_width,
+            movie_height,
+        );
+        PhysicalSize::new(
+            layout.width.round().max(1.0) as u32,
+            layout.height.round().max(1.0) as u32,
+        )
+    }
+
     pub fn window_to_movie_position(&self, position: PhysicalPosition<f64>) -> (f64, f64) {
-        let x = position.x;
-        let y = position.y - self.height_offset();
+        let layout = self.movie_view_layout();
+        let x =
+            ((position.x - layout.left) / layout.width) * f64::from(self.movie_viewport_size.width);
+        let y = ((position.y - layout.top) / layout.height)
+            * f64::from(self.movie_viewport_size.height);
         (x, y)
     }
 
     pub fn movie_to_window_position(&self, x: f64, y: f64) -> PhysicalPosition<f64> {
-        let y = y + self.height_offset();
-        PhysicalPosition::new(x, y)
+        let layout = self.movie_view_layout();
+        PhysicalPosition::new(
+            layout.left + (x / f64::from(self.movie_viewport_size.width)) * layout.width,
+            layout.top + (y / f64::from(self.movie_viewport_size.height)) * layout.height,
+        )
+    }
+
+    fn movie_to_window_size(&self, width: f64, height: f64) -> PhysicalSize<u32> {
+        let layout = self.movie_view_layout();
+        PhysicalSize::new(
+            ((width / f64::from(self.movie_viewport_size.width)) * layout.width)
+                .round()
+                .max(1.0) as u32,
+            ((height / f64::from(self.movie_viewport_size.height)) * layout.height)
+                .round()
+                .max(1.0) as u32,
+        )
+    }
+
+    pub fn currently_opened(&self) -> Option<&(ContentDescriptor, LaunchOptions)> {
+        self.gui.menu_bar.currently_opened.as_ref()
+    }
+
+    pub fn set_metrics_overlay_text(&mut self, text: String) {
+        self.metrics_overlay_text = text;
     }
 
     pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
@@ -370,7 +472,11 @@ impl GuiController {
 
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
+        let layout = self.movie_view_layout();
         let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
+            if !self.metrics_overlay_text.is_empty() {
+                paint_metrics_overlay(ui, layout, &self.metrics_overlay_text);
+            }
             self.gui.update(
                 self.egui_winit.egui_ctx(),
                 ui,
@@ -459,6 +565,14 @@ impl GuiController {
         } else {
             None
         };
+
+        if let Some(movie_view) = movie_view {
+            let movie_viewport_size = PhysicalSize::new(movie_view.width(), movie_view.height());
+            if self.movie_viewport_size != movie_viewport_size {
+                self.movie_viewport_size = movie_viewport_size;
+            }
+            self.update_movie_layout();
+        }
 
         {
             let surface_view = surface_texture.texture.create_view(&Default::default());
@@ -550,7 +664,7 @@ impl GuiController {
     pub fn set_ime_cursor_area(&self, cursor_area: ImeCursorArea) {
         self.window.set_ime_cursor_area(
             self.movie_to_window_position(cursor_area.x, cursor_area.y),
-            PhysicalSize::new(cursor_area.width, cursor_area.height),
+            self.movie_to_window_size(cursor_area.width, cursor_area.height),
         );
     }
 
@@ -568,6 +682,92 @@ impl GuiController {
             )));
         self.gui.on_player_destroyed();
     }
+}
+
+fn paint_metrics_overlay(ui: &egui::Ui, layout: super::movie::MovieViewLayout, text: &str) {
+    let scale = f64::from(ui.ctx().pixels_per_point());
+    let rect = egui::Rect::from_min_max(
+        egui::pos2((layout.left / scale) as f32, (layout.top / scale) as f32),
+        egui::pos2(
+            (layout.right() / scale) as f32,
+            (layout.bottom() / scale) as f32,
+        ),
+    )
+    .shrink(5.0);
+    if !rect.is_positive() {
+        return;
+    }
+    // Paint glyphs directly so this overlay has no hit target or focus.
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = egui::Color32::from_white_alpha(225);
+    let galley = painter.layout(
+        text.to_owned(),
+        egui::FontId::proportional(12.0),
+        color,
+        rect.width(),
+    );
+    let pos = rect.left_bottom() - egui::vec2(0.0, galley.size().y);
+    painter.galley_with_override_text_color(
+        pos + egui::vec2(1.0, 1.0),
+        galley.clone(),
+        egui::Color32::from_black_alpha(200),
+    );
+    painter.galley(pos, galley, color);
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn metrics_overlay_draws_without_capturing_input() {
+        let ctx = Context::default();
+        let layout = get_movie_view_layout(false, 640, 480, 1.0, 640, 480);
+        let pos = egui::pos2(12.0, 465.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [egui::Event::PointerMoved(pos), click(true), click(false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(640.0, 480.0),
+                )),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| paint_metrics_overlay(ui, layout, "FPS 30"));
+            output.textures_delta.clear();
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(s.shape, egui::Shape::Text(_)))
+            );
+            assert!(!ctx.egui_wants_pointer_input());
+            assert!(!ctx.egui_wants_keyboard_input());
+        }
+    }
+}
+
+fn default_movie_viewport_size(
+    window_size: PhysicalSize<u32>,
+    has_menu: bool,
+    scale_factor: f64,
+) -> PhysicalSize<u32> {
+    let menu_height = if has_menu {
+        (MENU_HEIGHT as f64 * scale_factor).round() as u32
+    } else {
+        0
+    };
+
+    PhysicalSize::new(
+        window_size.width.max(1),
+        window_size.height.saturating_sub(menu_height).max(1),
+    )
 }
 
 fn select_wgpu_backend(
@@ -618,7 +818,7 @@ fn try_wgpu_backend(backend: wgpu::Backends, window: Arc<Window>) -> Option<wgpu
 }
 
 // Load fallback fonts
-fn load_system_fonts(
+pub fn load_system_fonts(
     font_database: &Database,
     locale: unic_langid::LanguageIdentifier,
 ) -> egui::FontDefinitions {
@@ -640,10 +840,12 @@ fn load_system_fonts(
     queries.push((
         2,
         vec![
-            Family::Name("Noto Sans CJK"),     // Open font
-            Family::Name("Source Han Sans"),   // Open font, same as Noto Sans CJK
-            Family::Name("WenQuanYi Zen Hei"), // Open font
-            Family::Name("Arial Unicode MS"),  // MacOS
+            Family::Name("Noto Sans CJK"),      // Open font
+            Family::Name("Source Han Sans"),    // Open font, same as Noto Sans CJK
+            Family::Name("WenQuanYi Zen Hei"),  // Open font
+            Family::Name("Arial Unicode MS"),   // MacOS
+            Family::Name("Microsoft YaHei"),    // Windows Simplified Chinese
+            Family::Name("Microsoft JhengHei"), // Windows Traditional Chinese
         ],
     ));
 
@@ -668,19 +870,13 @@ fn load_system_fonts(
     // Chinese Simplified
     queries.push((
         3 + if is_sc { 0 } else { 1 },
-        vec![
-            Family::Name("Noto Sans CJK SC"), // Open font
-            Family::Name("Microsoft YaHei"),  // Windows
-        ],
+        vec![Family::Name("Noto Sans CJK SC")], // Open font
     ));
 
     // Chinese Traditional
     queries.push((
         3 + if is_tc { 0 } else { 1 },
-        vec![
-            Family::Name("Noto Sans CJK TC"),   // Open font
-            Family::Name("Microsoft JhengHei"), // Windows
-        ],
+        vec![Family::Name("Noto Sans CJK TC")], // Open font
     ));
 
     // Hebrew
@@ -744,7 +940,9 @@ fn register_family_font(
     let (name, fontdata) = match load_system_font(font_database, query) {
         Ok((name, fontdata)) => (name, fontdata),
         Err(e) => {
-            tracing::warn!("Failed to register {query:?} as {family}: {e}");
+            // Each query is an optional fallback; missing platform-specific
+            // families are expected and should not pollute normal logs.
+            tracing::debug!("Failed to register optional {query:?} as {family}: {e}");
             return;
         }
     };

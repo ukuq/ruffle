@@ -9,29 +9,41 @@ use ruffle_core::config::Letterbox;
 use ruffle_core::events::{GamepadButton, KeyCode};
 use ruffle_core::{LoadBehavior, PlayerRuntime, StageAlign, StageScaleMode};
 use ruffle_render::quality::StageQuality;
-use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
+use ruffle_render_wgpu::clap::{GpuMemoryHints, GraphicsBackend, PowerPreference};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 use url::Url;
 
-fn get_default_save_directory() -> std::path::PathBuf {
+fn default_save_directory_for(dir_name: &str) -> std::path::PathBuf {
     dirs::data_local_dir()
         .expect("Couldn't find a valid data_local dir")
-        .join("ruffle")
+        .join(dir_name)
         .join("SharedObjects")
 }
 
-fn get_default_config_directory() -> std::path::PathBuf {
+fn default_config_directory_for(dir_name: &str) -> std::path::PathBuf {
     dirs::config_local_dir()
         .expect("Couldn't find a valid config_local dir")
-        .join("ruffle")
+        .join(dir_name)
+}
+
+fn default_cache_directory_for(dir_name: &str) -> std::path::PathBuf {
+    dirs::cache_dir()
+        .expect("Couldn't find a valid cache dir")
+        .join(dir_name)
+}
+
+fn get_default_save_directory() -> std::path::PathBuf {
+    default_save_directory_for("ruffle")
+}
+
+fn get_default_config_directory() -> std::path::PathBuf {
+    default_config_directory_for("ruffle")
 }
 
 fn get_default_cache_directory() -> std::path::PathBuf {
-    dirs::cache_dir()
-        .expect("Couldn't find a valid cache dir")
-        .join("ruffle")
+    default_cache_directory_for("ruffle")
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -110,6 +122,22 @@ pub struct Opt {
     /// Default quality of the movie.
     #[clap(long, short)]
     pub quality: Option<StageQuality>,
+
+    /// Glow/drop-shadow blur resolution in percent: 100, 75 or 50.
+    /// Source images and final composites keep their original resolution.
+    /// Overrides RUFFLE_GPU_SOFT_FILTER_SCALE and saved preference.
+    #[clap(long, value_name = "PERCENT", value_parser(parse_soft_filter_scale))]
+    pub soft_filter_scale: Option<u8>,
+
+    /// Maximum MSAA sample count (1, 2, 4, 8, or 16).
+    /// Overrides automatic 2x capping at QHD/4K and saved preference.
+    #[clap(long, value_name = "SAMPLES", value_parser(parse_max_msaa))]
+    pub max_msaa: Option<u32>,
+
+    /// GPU memory allocation strategy hint (performance, memory, or compact).
+    /// This option temporarily overrides any stored preference.
+    #[clap(long)]
+    pub gpu_memory_hints: Option<GpuMemoryHints>,
 
     /// The alignment of the stage.
     #[clap(long, short, value_parser(parse_align))]
@@ -217,6 +245,10 @@ pub struct Opt {
     #[clap(long)]
     pub no_gui: bool,
 
+    /// Log process and renderer diagnostics once per second.
+    #[clap(long, action)]
+    pub diagnostics: bool,
+
     /// Remaps a specific button on a gamepad to a keyboard key.
     /// This can be used to add new gamepad support to existing games, for example mapping
     /// the D-pad to the arrow keys with -B d-pad-up=up -B d-pad-down=down etc.
@@ -272,6 +304,24 @@ fn parse_align(value: &str) -> Result<StageAlign, Error> {
         .map_err(|_| anyhow::anyhow!("Invalid stage alignment"))
 }
 
+fn parse_soft_filter_scale(value: &str) -> Result<u8, Error> {
+    match value.trim().parse::<u8>() {
+        Ok(v @ (50 | 75 | 100)) => Ok(v),
+        _ => Err(anyhow::anyhow!(
+            "Invalid soft filter scale `{value}`: expected 50, 75, or 100"
+        )),
+    }
+}
+
+fn parse_max_msaa(value: &str) -> Result<u32, Error> {
+    match value.trim().parse::<u32>() {
+        Ok(v @ (1 | 2 | 4 | 8 | 16)) => Ok(v),
+        _ => Err(anyhow::anyhow!(
+            "Invalid max MSAA `{value}`: expected 1, 2, 4, 8, or 16"
+        )),
+    }
+}
+
 fn parse_gamepad_button(mapping: &str) -> Result<(GamepadButton, KeyCode), Error> {
     let pos = mapping.find('=').ok_or_else(|| {
         anyhow!("invalid <gamepad button>=<key name>: no `=` found in `{mapping}`")
@@ -318,6 +368,24 @@ impl Opt {
                 (parameter.clone(), String::new())
             }
         })
+    }
+
+    /// Rewrites default storage/config/cache directories from `"ruffle"` to a
+    /// custom branding directory name unless the user explicitly overrode them
+    /// on the command line.
+    pub fn apply_branding_dirs(&mut self, dir_name: &str) {
+        if dir_name == "ruffle" {
+            return;
+        }
+        if self.save_directory == get_default_save_directory() {
+            self.save_directory = default_save_directory_for(dir_name);
+        }
+        if self.config == get_default_config_directory() {
+            self.config = default_config_directory_for(dir_name);
+        }
+        if self.cache_directory == get_default_cache_directory() {
+            self.cache_directory = default_cache_directory_for(dir_name);
+        }
     }
 }
 

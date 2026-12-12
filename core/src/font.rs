@@ -545,6 +545,60 @@ impl<'gc> Font<'gc> {
     pub fn sweep_caches(&self) {
         self.0.glyphs.sweep_caches();
     }
+
+    /// Immediately drops cached GPU `ShapeHandle`s for embedded SWF glyphs
+    /// (called when unloading a SWF library).
+    pub fn evict_all_swf_glyph_handles(self) -> usize {
+        match &self.0.glyphs {
+            GlyphSource::Memory { glyphs, .. } => glyphs
+                .iter()
+                .filter(|g| g.evict_gpu_handle())
+                .count(),
+            _ => 0,
+        }
+    }
+
+    /// Bounded per-frame idle eviction for either embedded SWF glyphs (`is_font_face == false`)
+    /// or `FontFace` device font glyphs (`is_font_face == true`).
+    /// Returns `(scanned, evicted)`.
+    pub fn evict_idle_glyphs_bounded(
+        self,
+        is_font_face: bool,
+        now_ms: u64,
+        idle_ms: u64,
+        cursor: &mut usize,
+        max_scan: usize,
+        max_evict: usize,
+    ) -> (usize, usize) {
+        if max_scan == 0 || max_evict == 0 {
+            return (0, 0);
+        }
+        match &self.0.glyphs {
+            GlyphSource::Memory { glyphs, .. } if !is_font_face => {
+                let len = glyphs.len();
+                if len == 0 {
+                    return (0, 0);
+                }
+                let mut scanned = 0;
+                let mut evicted = 0;
+                let limit = max_scan.min(len);
+                let mut idx = *cursor % len;
+                while scanned < limit && evicted < max_evict {
+                    if glyphs[idx].evict_gpu_handle_if_idle(now_ms, idle_ms) {
+                        evicted += 1;
+                    }
+                    scanned += 1;
+                    idx = (idx + 1) % len;
+                }
+                *cursor = idx;
+                (scanned, evicted)
+            }
+            GlyphSource::FontFace { face, .. } if is_font_face => {
+                face.evict_idle_glyphs_bounded(now_ms, idle_ms, cursor, max_scan, max_evict)
+            }
+            _ => (0, 0),
+        }
+    }
 }
 
 impl<'gc> FontLike<'gc> for Font<'gc> {

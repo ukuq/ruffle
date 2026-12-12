@@ -297,7 +297,7 @@ impl<'gc> Avm2Button<'gc> {
     }
 
     /// Get all the display objects representing button states.
-    fn all_state_children(
+    pub(crate) fn all_state_children(
         &self,
         weird_order: bool,
     ) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {
@@ -361,6 +361,7 @@ impl<'gc> Avm2Button<'gc> {
         }
 
         if let Some(old_state_child) = old_state_child {
+            old_state_child.clear_cached_bitmaps_recursive();
             old_state_child.set_parent(context, None);
         }
 
