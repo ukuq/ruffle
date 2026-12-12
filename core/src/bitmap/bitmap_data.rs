@@ -775,6 +775,9 @@ impl<'gc> BitmapRawData<'gc> {
     }
 
     pub fn dispose(&mut self) {
+        if let Some(ref handle) = self.bitmap_handle {
+            crate::filter_stamp_cache::notify_bitmap_handle_mutated(handle);
+        }
         self.width = 0;
         self.height = 0;
         self.pixels = Vec::new(); // free the CPU pixel buffer
@@ -825,6 +828,9 @@ impl<'gc> BitmapRawData<'gc> {
         sync_handle: Box<dyn SyncHandle>,
         region: PixelRegion,
     ) {
+        if let Some(ref handle) = self.bitmap_handle {
+            crate::filter_stamp_cache::notify_bitmap_handle_mutated(handle);
+        }
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
         self.inform_display_objects(gc_context);
     }
@@ -832,6 +838,10 @@ impl<'gc> BitmapRawData<'gc> {
     pub fn set_cpu_dirty(&mut self, gc_context: &Mutation<'gc>, region: PixelRegion) {
         debug_assert!(region.x_max <= self.width);
         debug_assert!(region.y_max <= self.height);
+
+        if let Some(ref handle) = self.bitmap_handle {
+            crate::filter_stamp_cache::notify_bitmap_handle_mutated(handle);
+        }
 
         #[cfg(feature = "egui")]
         self.egui_texture.borrow_mut().take();
@@ -914,6 +924,7 @@ impl<'gc> BitmapRawData<'gc> {
         let handle = self.bitmap_handle(renderer);
         match &self.dirty_state {
             DirtyState::CpuModified(region) => {
+                crate::filter_stamp_cache::notify_bitmap_handle_mutated(&handle);
                 if let Err(e) = renderer.update_texture(
                     &handle,
                     Bitmap::new(

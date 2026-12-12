@@ -1008,6 +1008,10 @@ impl Player {
     pub fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.mutate_with_update_context(|context| {
             context.renderer.set_viewport_dimensions(dimensions);
+            context
+                .library
+                .filter_stamp_cache_mut()
+                .update_budget_for_viewport(dimensions.width, dimensions.height);
             context.stage.build_matrices(context);
         });
 
@@ -2173,12 +2177,18 @@ impl Player {
     }
 
     pub fn diagnostic_info(&self) -> String {
+        let (stamp_entries, stamp_bytes, stamp_hits, stamp_misses) =
+            self.enter_arena(|_, gc_root, _| gc_root.library.filter_stamp_cache().stats());
         format!(
-            "{} bitmap_cache_rebuilds_total={} bitmap_cache_filtered_rebuilds={} bitmap_cache_rebuilds_max_frame={}",
+            "{} bitmap_cache_rebuilds_total={} bitmap_cache_filtered_rebuilds={} bitmap_cache_rebuilds_max_frame={} filter_stamp_entries={} filter_stamp_mb={:.1} filter_stamp_hits={} filter_stamp_misses={}",
             self.renderer.diagnostic_info(),
             self.bitmap_cache_rebuilds_total,
             self.bitmap_cache_filtered_rebuilds,
-            self.bitmap_cache_rebuilds_max_frame
+            self.bitmap_cache_rebuilds_max_frame,
+            stamp_entries,
+            stamp_bytes as f64 / (1024.0 * 1024.0),
+            stamp_hits,
+            stamp_misses,
         )
     }
 

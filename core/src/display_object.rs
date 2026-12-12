@@ -8,6 +8,7 @@ use crate::avm2::{
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
+use crate::filter_stamp_cache::{StampLookup, build_filter_stamp_key};
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -25,6 +26,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
+use std::sync::Arc;
 use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
 
 mod avm1_button;
@@ -156,11 +158,12 @@ impl BitmapCache {
         if let Some(current) = &mut self.bitmap
             && current.width == actual_width
             && current.height == actual_height
+            && Arc::strong_count(&current.handle.0) == 1
         {
-            return; // No need to resize it
+            return; // No need to resize it (exclusively owned)
         }
         let acceptable_size = if swf_version > 9 {
-            let total = actual_width * actual_height;
+            let total = u64::from(actual_width).saturating_mul(u64::from(actual_height));
             actual_width < 8191 && actual_height < 8191 && total < 16777215
         } else {
             actual_width < 2880 && actual_height < 2880
@@ -180,6 +183,26 @@ impl BitmapCache {
         } else {
             self.bitmap = None;
         }
+    }
+
+    /// Adopts a shared cached bitmap (e.g. from `FilterStampCache`) without
+    /// allocating a new GPU texture.
+    fn adopt_shared_bitmap(
+        &mut self,
+        matrix: Matrix,
+        source_width: u32,
+        source_height: u32,
+        draw_offset: Point<i32>,
+        bitmap: BitmapInfo,
+    ) {
+        self.matrix_a = matrix.a;
+        self.matrix_b = matrix.b;
+        self.matrix_c = matrix.c;
+        self.matrix_d = matrix.d;
+        self.source_width = source_width;
+        self.source_height = source_height;
+        self.draw_offset = draw_offset;
+        self.bitmap = Some(bitmap);
     }
 
     /// Explicitly clears the cached value and drops any resources.
@@ -1313,6 +1336,16 @@ pub fn render_base<'gc>(
         let swf_version = this.swf_version();
         filters.retain(|f| !f.impotent());
 
+        // For dirty filtered objects, check FilterStampCache before allocating a fresh GPU texture.
+        let mut deferred_filtered_rebuild: Option<(
+            u32,
+            u32,
+            u32,
+            u32,
+            Point<i32>,
+            Vec<Filter>,
+        )> = None;
+
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
             let width = bounds.width().to_pixels().ceil().max(0.0);
             let height = bounds.height().to_pixels().ceil().max(0.0);
@@ -1338,37 +1371,51 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
+                let actual_width = filter_rect.width().max(0) as u32;
+                let actual_height = filter_rect.height().max(0) as u32;
                 if cache.is_dirty(&base_transform.matrix, width, height) {
-                    let is_filtered_rebuild = !filters.is_empty();
-                    *context.bitmap_cache_rebuilds_used =
-                        context.bitmap_cache_rebuilds_used.saturating_add(1);
-                    if is_filtered_rebuild {
-                        *context.bitmap_cache_filtered_rebuilds =
-                            context.bitmap_cache_filtered_rebuilds.saturating_add(1);
+                    if !filters.is_empty()
+                        && context.renderer.is_offscreen_supported()
+                        && actual_width > 0
+                        && actual_height > 0
+                    {
+                        deferred_filtered_rebuild = Some((
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            filters,
+                        ));
+                    } else {
+                        if actual_width > 0 && actual_height > 0 {
+                            *context.bitmap_cache_rebuilds_used =
+                                context.bitmap_cache_rebuilds_used.saturating_add(1);
+                        }
+                        cache.update(
+                            context.renderer,
+                            base_transform.matrix,
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            swf_version,
+                        );
+                        cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
+                            bitmap,
+                            dirty: true,
+                            base_transform: base_transform.clone(),
+                            bounds,
+                            draw_offset,
+                            filters,
+                        });
                     }
-                    cache.update(
-                        context.renderer,
-                        base_transform.matrix,
-                        width,
-                        height,
-                        filter_rect.width() as u32,
-                        filter_rect.height() as u32,
-                        draw_offset,
-                        swf_version,
-                    );
-                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
-                        bitmap,
-                        dirty: true,
-                        base_transform,
-                        bounds,
-                        draw_offset,
-                        filters,
-                    });
                 } else {
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         bitmap,
                         dirty: false,
-                        base_transform,
+                        base_transform: base_transform.clone(),
                         bounds,
                         draw_offset,
                         filters,
@@ -1384,6 +1431,126 @@ pub fn render_base<'gc>(
                 }
                 cache.clear();
                 cache_info = None;
+            }
+        }
+
+        if let Some((width, height, actual_width, actual_height, draw_offset, filters)) =
+            deferred_filtered_rebuild
+        {
+            let offset_x = bounds.x_min - base_transform.matrix.tx
+                + Twips::from_pixels_i32(draw_offset.x);
+            let offset_y = bounds.y_min - base_transform.matrix.ty
+                + Twips::from_pixels_i32(draw_offset.y);
+
+            let mut transform_stack = TransformStack::new();
+            transform_stack.push(&Transform {
+                color_transform: Default::default(),
+                matrix: Matrix {
+                    tx: -offset_x,
+                    ty: -offset_y,
+                    ..base_transform.matrix
+                },
+                perspective_projection: base_transform.perspective_projection,
+                tz: Default::default(),
+            });
+            let mut offscreen_context = RenderContext {
+                renderer: context.renderer,
+                commands: CommandList::new(),
+                cache_draws: context.cache_draws,
+                bitmap_cache_rebuilds_used: &mut *context.bitmap_cache_rebuilds_used,
+                bitmap_cache_filtered_rebuilds: &mut *context.bitmap_cache_filtered_rebuilds,
+                gc_context: context.gc_context,
+                library: context.library,
+                ui: context.ui,
+                transform_stack: &mut transform_stack,
+                is_offscreen: true,
+                use_bitmap_cache: true,
+                stage: context.stage,
+                player_runtime: context.player_runtime,
+            };
+            render_self_with_scaling_grid(this, &mut offscreen_context, &options);
+
+            let clear = this.opaque_background().unwrap_or_default();
+            let stamp_key_and_deps = build_filter_stamp_key(
+                actual_width,
+                actual_height,
+                clear,
+                &offscreen_context.commands,
+                &filters,
+            );
+            let stamp_lookup = stamp_key_and_deps
+                .as_ref()
+                .map(|(key, _)| offscreen_context.library.filter_stamp_cache_mut().lookup(*key));
+
+            match stamp_lookup {
+                Some(StampLookup::Hit(cached_bitmap)) => {
+                    if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+                        cache.adopt_shared_bitmap(
+                            base_transform.matrix,
+                            width,
+                            height,
+                            draw_offset,
+                            cached_bitmap.clone(),
+                        );
+                    }
+                    cache_info = Some(DrawCacheInfo {
+                        bitmap: cached_bitmap,
+                        dirty: false,
+                        base_transform,
+                        bounds,
+                        draw_offset,
+                        filters: Vec::new(),
+                    });
+                }
+                other => {
+                    *offscreen_context.bitmap_cache_rebuilds_used = offscreen_context
+                        .bitmap_cache_rebuilds_used
+                        .saturating_add(1);
+                    *offscreen_context.bitmap_cache_filtered_rebuilds = offscreen_context
+                        .bitmap_cache_filtered_rebuilds
+                        .saturating_add(1);
+                    let allocated = if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+                        cache.update(
+                            offscreen_context.renderer,
+                            base_transform.matrix,
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            swf_version,
+                        );
+                        cache.bitmap()
+                    } else {
+                        None
+                    };
+                    if let Some(bitmap) = allocated {
+                        if matches!(other, Some(StampLookup::Promote))
+                            && let Some((key, deps)) = stamp_key_and_deps
+                        {
+                            offscreen_context.library.filter_stamp_cache_mut().insert(
+                                key,
+                                bitmap.clone(),
+                                deps,
+                            );
+                        }
+                        offscreen_context.cache_draws.push(BitmapCacheEntry {
+                            handle: bitmap.handle.clone(),
+                            commands: offscreen_context.commands,
+                            clear,
+                            filters,
+                        });
+                        cache_info = Some(DrawCacheInfo {
+                            bitmap,
+                            // Already queued into cache_draws above
+                            dirty: false,
+                            base_transform,
+                            bounds,
+                            draw_offset,
+                            filters: Vec::new(),
+                        });
+                    }
+                }
             }
         }
         cache_info
@@ -2599,6 +2766,24 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn set_bitmap_cached_preference(self, value: bool) {
         self.base().set_bitmap_cached_preference(value)
+    }
+
+    /// Releases cached GPU bitmap textures for this display object and its descendants while
+    /// preserving the `cacheAsBitmap` state so they can be regenerated if rendered again.
+    #[no_dynamic]
+    fn clear_cached_bitmaps_recursive(self) {
+        if let Some(cache) = &mut *self.base().bitmap_cache_mut() {
+            cache.clear();
+        }
+        if let Some(container) = self.as_container() {
+            for child in container.iter_render_list() {
+                child.clear_cached_bitmaps_recursive();
+            }
+        } else if let Some(button) = self.as_avm2_button() {
+            for state in button.all_state_children(false) {
+                state.clear_cached_bitmaps_recursive();
+            }
+        }
     }
 
     /// Whether this display object has a scroll rectangle applied.

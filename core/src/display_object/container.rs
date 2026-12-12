@@ -218,15 +218,16 @@ pub trait TDisplayObjectContainer<'gc>:
         child.set_place_frame(0);
         child.set_depth(depth);
 
-        if let Some(removed_child) = removed_child
-            && !self.raw_container().is_action_script_3()
-        {
-            // The parent of `removed_child` should NOT be set to `None` here.
-            // It's theoretically impossible for an AVM2 child to end up here(?),
-            // and doing so for AVM1 can e.g. break the logic of the audio
-            // manager's `stop_sounds_on_parent_and_children` method.
-            // (See https://github.com/ruffle-rs/ruffle/issues/21500)
-            removed_child.avm1_unload(context);
+        if let Some(removed_child) = removed_child {
+            removed_child.clear_cached_bitmaps_recursive();
+            if !self.raw_container().is_action_script_3() {
+                // The parent of `removed_child` should NOT be set to `None` here.
+                // It's theoretically impossible for an AVM2 child to end up here(?),
+                // and doing so for AVM1 can e.g. break the logic of the audio
+                // manager's `stop_sounds_on_parent_and_children` method.
+                // (See https://github.com/ruffle-rs/ruffle/issues/21500)
+                removed_child.avm1_unload(context);
+            }
         }
 
         let this: DisplayObject<'_> = self.into();
@@ -386,6 +387,7 @@ pub trait TDisplayObjectContainer<'gc>:
             ChildContainer::remove_child_from_render_list(this, child, context);
 
         if removed_from_render_list {
+            child.clear_cached_bitmaps_recursive();
             if !this.raw_container().is_action_script_3() {
                 child.avm1_unload(context);
             } else if child.object2().is_some() {

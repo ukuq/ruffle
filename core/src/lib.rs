@@ -24,6 +24,7 @@ pub mod context_menu;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
+pub mod filter_stamp_cache;
 pub mod focus_tracker;
 pub mod font;
 mod frame_lifecycle;

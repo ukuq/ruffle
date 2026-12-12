@@ -13,6 +13,7 @@ use ruffle_wstr::{WStr, WString};
 use swf::CharacterId;
 
 use crate::backend::ui::{FontDefinition, UiBackend};
+use crate::filter_stamp_cache::FilterStampCache;
 use crate::font::DefaultFont;
 use fnv::{FnvHashMap, FnvHashSet};
 use std::collections::HashMap;
@@ -430,6 +431,10 @@ pub struct Library<'gc> {
     /// A list of the symbols associated with specific AVM2 constructor
     /// prototypes.
     avm2_class_registry: Avm2ClassRegistry<'gc>,
+
+    /// Cross-frame and cross-instance cache of rendered filtered display object stamps.
+    #[collect(require_static)]
+    filter_stamp_cache: FilterStampCache,
 }
 
 impl<'gc> Library<'gc> {
@@ -443,6 +448,7 @@ impl<'gc> Library<'gc> {
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
+            filter_stamp_cache: FilterStampCache::new(),
         }
     }
 
@@ -773,12 +779,21 @@ impl<'gc> Library<'gc> {
         &mut self.avm2_class_registry
     }
 
-    /// Evicts cached font resources that haven't been used, across all device
-    /// fonts. Meant to be called once per rendered frame.
-    pub fn sweep_font_caches(&self) {
+    pub fn filter_stamp_cache(&self) -> &FilterStampCache {
+        &self.filter_stamp_cache
+    }
+
+    pub fn filter_stamp_cache_mut(&mut self) -> &mut FilterStampCache {
+        &mut self.filter_stamp_cache
+    }
+
+    /// Evicts cached font resources and idle/evicted filter stamps.
+    /// Meant to be called once per rendered frame.
+    pub fn sweep_font_caches(&mut self) {
         for font in self.device_fonts.iter_all() {
             font.sweep_caches();
         }
+        self.filter_stamp_cache.end_frame();
     }
 }
 
