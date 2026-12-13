@@ -364,6 +364,16 @@ impl PreferencesDialog {
         }
         ui.end_row();
 
+        if self.gpu_memory_hints == GpuMemoryHints::Performance {
+            ui.label("");
+            let warning_color = ui.visuals().warn_fg_color;
+            ui.colored_label(
+                warning_color,
+                text(locale, "gpu-memory-hints-performance-warning"),
+            );
+            ui.end_row();
+        }
+
         ui.label(text(locale, "soft-filter-scale"))
             .on_hover_text(text(locale, "soft-filter-scale-description"));
         if self.soft_filter_scale_readonly {

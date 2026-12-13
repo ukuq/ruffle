@@ -1560,7 +1560,7 @@ async fn request_device(
 
     features |= optional_features & adapter.features();
 
-    let memory_hints = resolve_memory_hints(memory_hints_override);
+    let memory_hints = resolve_memory_hints(adapter, memory_hints_override);
     tracing::info!("GPU memory policy: hints={memory_hints:?}");
 
     adapter
@@ -1581,7 +1581,11 @@ fn default_compact_memory_hints() -> wgpu::MemoryHints {
     }
 }
 
-fn resolve_memory_hints(override_hint: Option<wgpu::MemoryHints>) -> wgpu::MemoryHints {
+fn resolve_memory_hints(
+    adapter: &wgpu::Adapter,
+    override_hint: Option<wgpu::MemoryHints>,
+) -> wgpu::MemoryHints {
+    // The environment variable is an explicit advanced override and is kept as-is.
     if let Ok(raw) = std::env::var("RUFFLE_GPU_MEMORY_HINTS") {
         match raw.trim().to_ascii_lowercase().as_str() {
             "performance" => return wgpu::MemoryHints::Performance,
@@ -1594,7 +1598,49 @@ fn resolve_memory_hints(override_hint: Option<wgpu::MemoryHints>) -> wgpu::Memor
             }
         }
     }
-    override_hint.unwrap_or_else(default_compact_memory_hints)
+    let hint = override_hint.unwrap_or_else(default_compact_memory_hints);
+    clamp_performance_hint_for_backend(adapter, hint)
+}
+
+/// Vulkan and OpenGL memory allocators reserve large blocks when given the
+/// `Performance` hint. On cards with little VRAM this can reserve almost the
+/// entire device (e.g. ~1.8 GiB on a 2 GiB GTX 950) and make otherwise valid
+/// frame allocations fail with `OutOfMemory`. Use compact blocks instead; the
+/// hint only affects allocator block sizing and does not change rendering
+/// output or image quality.
+fn clamp_performance_hint_for_backend(
+    adapter: &wgpu::Adapter,
+    hint: wgpu::MemoryHints,
+) -> wgpu::MemoryHints {
+    let info = adapter.get_info();
+    if should_downgrade_performance_hint(info.backend)
+        && matches!(&hint, wgpu::MemoryHints::Performance)
+    {
+        tracing::warn!(
+            "GPU memory hint 'performance' is unsafe on {:?}; falling back to compact blocks to avoid VRAM exhaustion",
+            info.backend
+        );
+        default_compact_memory_hints()
+    } else {
+        hint
+    }
+}
+
+fn should_downgrade_performance_hint(backend: wgpu::Backend) -> bool {
+    matches!(backend, wgpu::Backend::Vulkan | wgpu::Backend::Gl)
+}
+
+#[cfg(test)]
+mod memory_hint_tests {
+    use super::should_downgrade_performance_hint;
+
+    #[test]
+    fn performance_hint_is_only_downgraded_on_vulkan_and_gl() {
+        assert!(should_downgrade_performance_hint(wgpu::Backend::Vulkan));
+        assert!(should_downgrade_performance_hint(wgpu::Backend::Gl));
+        assert!(!should_downgrade_performance_hint(wgpu::Backend::Dx12));
+        assert!(!should_downgrade_performance_hint(wgpu::Backend::Metal));
+    }
 }
 
 /// Determines how we choose our frame buffer

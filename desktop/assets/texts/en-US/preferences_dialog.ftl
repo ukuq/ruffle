@@ -12,7 +12,8 @@ graphics-power-high = High (e.g. GPU)
 gpu-memory-hints = GPU Memory Policy
 gpu-memory-hints-performance = Performance
 gpu-memory-hints-memory = Low Memory Usage
-gpu-memory-hints-compact = Compact Blocks (8-32 MiB)
+gpu-memory-hints-compact = Compact Blocks (4-16 MiB)
+gpu-memory-hints-performance-warning = Performance is automatically downgraded to Compact Blocks on Vulkan/OpenGL; DX12/Metal keep Performance.
 
 soft-filter-scale-auto = Auto (4K: 50% / 2K: 75%)
 
