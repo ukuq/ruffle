@@ -246,6 +246,17 @@ impl<'gc> Bitmap<'gc> {
     pub fn set_bitmap_data(self, context: &mut UpdateContext<'gc>, bitmap_data: BitmapData<'gc>) {
         let weak_self = DisplayObjectWeak::Bitmap(self.downgrade());
 
+        // A trimmed sprite frame comes with its own registration offset.
+        // Switch the pixels and local origin together; the enclosing sprite
+        // can still interpolate its translation independently.
+        #[cfg(feature = "demo120")]
+        if !self.bitmap_data().ptr_eq(bitmap_data)
+            || self.0.width.get() != bitmap_data.width()
+            || self.0.height.get() != bitmap_data.height()
+        {
+            crate::motion::reset(&self.base().motion);
+        }
+
         self.0
             .bitmap_data
             .get()

@@ -3,7 +3,7 @@ use crate::layouts::BindLayouts;
 use crate::shaders::Shaders;
 use crate::surface::mask::MaskMode;
 use crate::{PosColorVertex, PosUvVertex, PosVertex};
-use enum_map::{EnumMap, enum_map};
+use enum_map::{Enum, EnumMap, enum_map};
 use wgpu::{BlendState, PrimitiveTopology, vertex_attr_array};
 
 pub const VERTEX_BUFFERS_DESCRIPTION_POS: [Option<wgpu::VertexBufferLayout>; 1] =
@@ -41,6 +41,29 @@ pub struct ShapePipeline {
     stencilless: wgpu::RenderPipeline,
 }
 
+#[derive(Enum, Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DirectComplexBlendMode {
+    Overlay,
+    HardLight,
+}
+
+impl DirectComplexBlendMode {
+    pub fn from_complex(blend: ComplexBlend) -> Option<Self> {
+        match blend {
+            ComplexBlend::Overlay => Some(Self::Overlay),
+            ComplexBlend::HardLight => Some(Self::HardLight),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DirectComplexBlendPipelines {
+    pub color: ShapePipeline,
+    pub gradient: ShapePipeline,
+    pub bitmap: ShapePipeline,
+}
+
 #[derive(Debug)]
 pub struct Pipelines {
     pub color: ShapePipeline,
@@ -57,6 +80,7 @@ pub struct Pipelines {
     pub bitmap: EnumMap<TrivialBlend, ShapePipeline>,
     pub gradients: ShapePipeline,
     pub complex_blends: EnumMap<ComplexBlend, ShapePipeline>,
+    pub direct_complex_blends: EnumMap<DirectComplexBlendMode, DirectComplexBlendPipelines>,
     pub alpha_mask: ShapePipeline,
 }
 
@@ -148,12 +172,79 @@ impl Pipelines {
                 format,
                 &shaders.blend_shaders[blend],
                 msaa_sample_count,
-                &VERTEX_BUFFERS_DESCRIPTION_POS,
+                &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
                 &complex_blend_bindings,
                 BlendState::REPLACE,
                 0,
                 PrimitiveTopology::TriangleList,
             )
+        };
+
+        let direct_color_bindings = vec![
+            Some(&bind_layouts.globals),
+            Some(&bind_layouts.transforms),
+            Some(&bind_layouts.bitmap),
+        ];
+        let direct_gradient_bindings = vec![
+            Some(&bind_layouts.globals),
+            Some(&bind_layouts.transforms),
+            Some(&bind_layouts.gradient),
+            Some(&bind_layouts.bitmap),
+        ];
+        let direct_bitmap_bindings = vec![
+            Some(&bind_layouts.globals),
+            Some(&bind_layouts.transforms),
+            Some(&bind_layouts.bitmap),
+            Some(&bind_layouts.bitmap),
+        ];
+        let direct_complex_blends = enum_map! {
+            mode => {
+                let constants: &[(&str, f64)] = match mode {
+                    DirectComplexBlendMode::Overlay => &[("is_hardlight", 0.0)],
+                    DirectComplexBlendMode::HardLight => &[("is_hardlight", 1.0)],
+                };
+                DirectComplexBlendPipelines {
+                    color: create_shape_pipeline_with_constants(
+                        &format!("Direct Complex Blend Color: {mode:?}"),
+                        device,
+                        format,
+                        &shaders.direct_blend_color_shader,
+                        msaa_sample_count,
+                        &VERTEX_BUFFERS_DESCRIPTION_COLOR,
+                        &direct_color_bindings,
+                        BlendState::REPLACE,
+                        0,
+                        PrimitiveTopology::TriangleList,
+                        constants,
+                    ),
+                    gradient: create_shape_pipeline_with_constants(
+                        &format!("Direct Complex Blend Gradient: {mode:?}"),
+                        device,
+                        format,
+                        &shaders.direct_blend_gradient_shader,
+                        msaa_sample_count,
+                        &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
+                        &direct_gradient_bindings,
+                        BlendState::REPLACE,
+                        0,
+                        PrimitiveTopology::TriangleList,
+                        constants,
+                    ),
+                    bitmap: create_shape_pipeline_with_constants(
+                        &format!("Direct Complex Blend Bitmap: {mode:?}"),
+                        device,
+                        format,
+                        &shaders.direct_blend_bitmap_shader,
+                        msaa_sample_count,
+                        &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
+                        &direct_bitmap_bindings,
+                        BlendState::REPLACE,
+                        0,
+                        PrimitiveTopology::TriangleList,
+                        constants,
+                    ),
+                }
+            }
         };
 
         let bitmap_blend_bindings = vec![
@@ -258,6 +349,7 @@ impl Pipelines {
             bitmap_opaque_dummy_stencil: bitmap_opaque_dummy_depth,
             gradients: gradient_pipeline,
             complex_blends: complex_blend_pipelines,
+            direct_complex_blends,
             alpha_mask: alpha_mask_pipeline,
         }
     }
@@ -333,6 +425,35 @@ fn create_shape_pipeline(
     immediate_size: u32,
     primitive_topology: PrimitiveTopology,
 ) -> ShapePipeline {
+    create_shape_pipeline_with_constants(
+        name,
+        device,
+        format,
+        shader,
+        msaa_sample_count,
+        vertex_buffers_layout,
+        bind_group_layouts,
+        blend,
+        immediate_size,
+        primitive_topology,
+        &[],
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn create_shape_pipeline_with_constants(
+    name: &str,
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    shader: &wgpu::ShaderModule,
+    msaa_sample_count: u32,
+    vertex_buffers_layout: &[Option<wgpu::VertexBufferLayout<'_>>],
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+    blend: BlendState,
+    immediate_size: u32,
+    primitive_topology: PrimitiveTopology,
+    fragment_constants: &[(&str, f64)],
+) -> ShapePipeline {
     let pipeline_layout_label = create_debug_label!("{} shape pipeline layout", name);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: pipeline_layout_label.as_deref(),
@@ -365,7 +486,7 @@ fn create_shape_pipeline(
             })],
             vertex_buffers_layout,
             msaa_sample_count,
-            &[],
+            fragment_constants,
             primitive_topology,
         ))
     };
@@ -384,7 +505,7 @@ fn create_shape_pipeline(
             })],
             vertex_buffers_layout,
             msaa_sample_count,
-            &[],
+            fragment_constants,
             primitive_topology,
         )),
         |mask_mode| match mask_mode {

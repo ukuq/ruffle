@@ -23,8 +23,12 @@ use open_url_dialog::OpenUrlDialog;
 use preferences_dialog::PreferencesDialog;
 use ruffle_core::Player;
 use ruffle_frontend_utils::content::ContentDescriptor;
+use ruffle_render_wgpu::descriptors::Descriptors;
 use select_path_dialog::{SelectPathDialog, SelectPathDialogConfiguration};
-use std::{collections::VecDeque, sync::Weak};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 use unic_langid::LanguageIdentifier;
 use volume_controls::VolumeControls;
 use winit::event_loop::EventLoopProxy;
@@ -61,6 +65,7 @@ pub struct Dialogs {
     is_about_visible: bool,
 
     preferences: GlobalPreferences,
+    descriptors: Arc<Descriptors>,
 }
 
 pub enum DialogDescriptor {
@@ -79,6 +84,7 @@ impl Dialogs {
         default_content: Option<ContentDescriptor>,
         window: Weak<winit::window::Window>,
         event_loop: EventLoopProxy<RuffleEvent>,
+        descriptors: Arc<Descriptors>,
     ) -> Self {
         let picker = FilePicker::new(window.clone(), preferences.clone(), event_loop.clone());
         Self {
@@ -111,6 +117,7 @@ impl Dialogs {
             event_loop,
             picker,
             preferences,
+            descriptors,
         }
     }
 
@@ -147,6 +154,7 @@ impl Dialogs {
         self.preferences_dialog = Some(PreferencesDialog::new(
             self.preferences.clone(),
             self.window.upgrade(),
+            self.descriptors.clone(),
         ));
     }
 

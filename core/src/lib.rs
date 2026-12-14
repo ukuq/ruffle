@@ -7,6 +7,8 @@
 
 #[macro_use]
 mod display_object;
+#[cfg(feature = "demo120")]
+mod motion;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
 
 #[macro_use]
@@ -18,12 +20,14 @@ mod avm2;
 mod avm_rng;
 mod binary_data;
 pub mod bitmap;
+pub mod cache_policy;
 mod character;
 pub mod context;
 pub mod context_menu;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
+pub mod filter_stamp_cache;
 pub mod focus_tracker;
 pub mod font;
 mod frame_lifecycle;

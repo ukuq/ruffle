@@ -1,22 +1,9 @@
 use crate::blend::{ComplexBlend, TrivialBlend};
 use crate::pipelines::Pipelines;
-use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets};
+use crate::surface::buffers::{ChunkBuffers, DrawOffsets};
 use crate::surface::mask::MaskState;
 use crate::surface::target::PoolOrArcTexture;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
-
-pub enum Chunk {
-    Draw {
-        chunk: Vec<DrawCommand>,
-        needs_stencil: bool,
-        chunk_buffer_builder: ChunkBufferBuilder,
-    },
-    Blend {
-        texture: PoolOrArcTexture,
-        blend_mode: ChunkBlendMode,
-        needs_stencil: bool,
-    },
-}
 
 #[derive(Debug)]
 pub enum ChunkBlendMode {

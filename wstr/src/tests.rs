@@ -40,6 +40,54 @@ fn roundtrip() {
 }
 
 #[test]
+fn utf8_bytes_beyond_unicode_range() {
+    // Flash accepts these four-byte sequences and masks each surrogate to ten bits.
+    let cases: &[(&[u8], &[u16])] = &[
+        (b"\xF4\x90\x80\x80", &[0xD800, 0xDC00]),
+        (b"\xF4\xBF\xBF\xBF", &[0xD8BF, 0xDFFF]),
+        (b"\xF5\x80\x80\x80", &[0xD8C0, 0xDC00]),
+        (b"\xF7\xBF\xBF\xBF", &[0xDBBF, 0xDFFF]),
+    ];
+    for &(bytes, units) in cases {
+        // Exercise both narrow and already-wide buffers, with surrounding text.
+        for prefix in ["abc", "中文"] {
+            let mut input = prefix.as_bytes().to_vec();
+            input.extend_from_slice(bytes);
+            input.push(b'!');
+            let mut expected = WString::from_utf8(prefix);
+            expected.push_str(WStr::from_units(units));
+            expected.push_byte(b'!');
+
+            assert_eq!(WString::from_utf8_bytes(input.clone()), expected);
+            assert_eq!(from_utf8_bytes(&input).as_ref(), expected.as_wstr());
+            let mut appended = WString::from_utf8(prefix);
+            appended.push_utf8_bytes(bytes);
+            appended.push_byte(b'!');
+            assert_eq!(appended, expected);
+        }
+    }
+}
+
+#[test]
+fn utf8_bytes_flash_decoding() {
+    let cases: &[(&[u8], &[u16])] = &[
+        (b"\xF0\x90\x80\x80", &[0xD800, 0xDC00]),
+        (b"\xF4\x8F\xBF\xBF", &[0xDBFF, 0xDFFF]),
+        (b"\xED\xA0\xBD", &[0xD83D]),
+        (b"\xF9\x80\x80\x80\x80", &[0xD8C0, 0xDC00, 0x80]),
+        (b"\xC1\x80", &[0xC1, 0x80]),
+        (b"\xF4\x90\x80", &[0xF4, 0x90, 0x80]),
+        (b"\xF4\x90a\x80", &[0xF4, 0x90, 0x61, 0x80]),
+    ];
+    for &(bytes, units) in cases {
+        assert_eq!(
+            WString::from_utf8_bytes(bytes.to_vec()),
+            WStr::from_units(units)
+        );
+    }
+}
+
+#[test]
 #[rustfmt::skip]
 fn eq() {
     let a1 = bstr!(b"hello");

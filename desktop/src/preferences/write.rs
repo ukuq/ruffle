@@ -5,7 +5,8 @@ use crate::log::FilenamePattern;
 use crate::preferences::storage::StorageBackend;
 use crate::preferences::{GlobalPreferencesWatchers, SavedGlobalPreferences};
 use ruffle_frontend_utils::parse::DocumentHolder;
-use ruffle_render_wgpu::clap::{GraphicsBackend, PowerPreference};
+use ruffle_render::quality::StageQuality;
+use ruffle_render_wgpu::clap::{GpuMemoryHints, GraphicsBackend, PowerPreference};
 use toml_edit::value;
 use unic_langid::LanguageIdentifier;
 
@@ -34,6 +35,60 @@ impl<'a> PreferencesWriter<'a> {
         self.0.edit(|values, toml_document| {
             toml_document["graphics_power_preference"] = value(preference.as_str());
             values.graphics_power_preference = preference;
+        })
+    }
+
+    pub fn set_gpu_memory_hints(&mut self, hints: GpuMemoryHints) {
+        self.0.edit(|values, toml_document| {
+            toml_document["gpu_memory_hints"] = value(hints.as_str());
+            values.gpu_memory_hints = hints;
+        })
+    }
+
+    pub fn set_soft_filter_scale(&mut self, scale: Option<u8>) {
+        self.0.edit(|values, toml_document| {
+            let normalized = scale.filter(|v| matches!(v, 50 | 75 | 100));
+            if let Some(percent) = normalized {
+                toml_document["soft_filter_scale"] = value(i64::from(percent));
+            } else {
+                toml_document.remove("soft_filter_scale");
+            }
+            values.soft_filter_scale = normalized;
+        })
+    }
+
+    pub fn set_max_msaa(&mut self, samples: Option<u32>) {
+        self.0.edit(|values, toml_document| {
+            let normalized = samples.filter(|v| matches!(v, 1 | 2 | 4 | 8 | 16));
+            if let Some(count) = normalized {
+                toml_document["max_msaa"] = value(i64::from(count));
+            } else {
+                toml_document.remove("max_msaa");
+            }
+            values.max_msaa = normalized;
+        })
+    }
+
+    pub fn set_default_quality(&mut self, quality: Option<StageQuality>) {
+        self.0.edit(|values, toml_document| {
+            if let Some(quality) = quality {
+                toml_document["default_quality"] = value(quality.to_string());
+            } else {
+                toml_document.remove("default_quality");
+            }
+            values.default_quality = quality;
+        })
+    }
+
+    pub fn set_default_frame_rate(&mut self, frame_rate: Option<f64>) {
+        self.0.edit(|values, toml_document| {
+            let normalized = frame_rate.filter(|v| v.is_finite() && (1.0..=240.0).contains(v));
+            if let Some(fps) = normalized {
+                toml_document["default_frame_rate"] = value(fps);
+            } else {
+                toml_document.remove("default_frame_rate");
+            }
+            values.default_frame_rate = normalized;
         })
     }
 
@@ -152,6 +207,17 @@ impl<'a> PreferencesWriter<'a> {
                 toml_document.remove("device_font_renderer");
             }
             values.device_font_renderer = device_font_renderer;
+        });
+    }
+
+    /// Persists or removes an extension-defined top-level string key in `preferences.toml`.
+    pub fn set_custom_string(&mut self, key: &str, val: Option<String>) {
+        self.0.edit(|_, toml_document| {
+            if let Some(val) = val {
+                toml_document[key] = value(val);
+            } else {
+                toml_document.remove(key);
+            }
         });
     }
 }
@@ -385,6 +451,30 @@ mod tests {
         test(
             "device_font_renderer = \"freetype\"",
             |writer| writer.set_device_font_renderer(None),
+            "",
+        );
+    }
+    #[test]
+    fn set_performance_and_display_preferences() {
+        test(
+            "",
+            |writer| {
+                writer.set_gpu_memory_hints(GpuMemoryHints::Compact);
+                writer.set_soft_filter_scale(Some(50));
+                writer.set_max_msaa(Some(2));
+                writer.set_default_quality(Some(StageQuality::Best));
+                writer.set_default_frame_rate(Some(60.0));
+            },
+            "gpu_memory_hints = \"compact\"\nsoft_filter_scale = 50\nmax_msaa = 2\ndefault_quality = \"best\"\ndefault_frame_rate = 60.0\n",
+        );
+        test(
+            "soft_filter_scale = 50\nmax_msaa = 2\ndefault_quality = \"best\"\ndefault_frame_rate = 60.0\n",
+            |writer| {
+                writer.set_soft_filter_scale(None);
+                writer.set_max_msaa(None);
+                writer.set_default_quality(None);
+                writer.set_default_frame_rate(None);
+            },
             "",
         );
     }

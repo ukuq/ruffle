@@ -1304,17 +1304,22 @@ impl<'gc> EditText<'gc> {
                 |pos, transform, glyph, advance, x| {
                     if glyph.renderable(context) {
                         // If it's highlighted, override the color.
-                        if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
-                            let color_transform = match context.player_runtime {
-                                PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
-                                PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                        let use_native_color = glyph.has_native_color();
+                        let selected = matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos));
+                        if selected || use_native_color {
+                            // Selected text overrides color based on runtime; native-color
+                            // glyphs already carry their own fill colors.
+                            let color_transform = if use_native_color {
+                                ColorTransform::IDENTITY
+                            } else {
+                                match context.player_runtime {
+                                    PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
+                                    PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                                }
                             };
-                            context.transform_stack.push(&Transform {
-                                matrix: transform.matrix,
-                                color_transform,
-                                perspective_projection: transform.perspective_projection,
-                                tz: transform.tz,
-                            });
+                            let mut glyph_transform = transform.clone();
+                            glyph_transform.color_transform = color_transform;
+                            context.transform_stack.push(&glyph_transform);
                         } else {
                             context.transform_stack.push(transform);
                         }

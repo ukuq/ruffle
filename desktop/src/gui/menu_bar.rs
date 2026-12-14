@@ -1,4 +1,5 @@
 use crate::custom_event::{OpenType, RuffleEvent};
+use crate::extension::{ExtensionMenuContext, SharedExtension};
 use crate::gui::dialogs::Dialogs;
 use crate::gui::{DebugMessage, text};
 use crate::player::LaunchOptions;
@@ -17,6 +18,7 @@ pub struct MenuBar {
     event_loop: EventLoopProxy<RuffleEvent>,
     default_launch_options: LaunchOptions,
     preferences: GlobalPreferences,
+    extension: SharedExtension,
 
     cached_recents: Option<Vec<Recent>>,
     pub currently_opened: Option<(ContentDescriptor, LaunchOptions)>,
@@ -37,6 +39,7 @@ impl MenuBar {
         event_loop: EventLoopProxy<RuffleEvent>,
         default_launch_options: LaunchOptions,
         preferences: GlobalPreferences,
+        extension: SharedExtension,
     ) -> Self {
         Self {
             event_loop,
@@ -44,6 +47,22 @@ impl MenuBar {
             cached_recents: None,
             currently_opened: None,
             preferences,
+            extension,
+        }
+    }
+
+    fn menu_context<'a>(
+        &'a self,
+        locale: &'a LanguageIdentifier,
+        player_active: bool,
+    ) -> ExtensionMenuContext<'a> {
+        ExtensionMenuContext {
+            locale,
+            event_loop: &self.event_loop,
+            default_launch_options: &self.default_launch_options,
+            currently_opened: self.currently_opened.as_ref(),
+            preferences: &self.preferences,
+            player_active,
         }
     }
 
@@ -177,6 +196,8 @@ impl MenuBar {
                                 player.debug_ui().queue_message(DebugMessage::SearchForDisplayObject);
                             }
                         }
+                        let ctx = self.menu_context(locale, player.is_some());
+                        self.extension.borrow_mut().debug_menu_items(&ctx, ui);
                     });
                 });
                 ui.menu_button(text(locale, "help-menu"), |ui| {
@@ -197,9 +218,17 @@ impl MenuBar {
                         dialogs.open_about_screen();
                         ui.close();
                     }
+                    let ctx = self.menu_context(locale, player.is_some());
+                    self.extension.borrow_mut().help_menu_items(&ctx, ui);
                 });
+                let ctx = self.menu_context(locale, player.is_some());
+                self.extension.borrow_mut().extra_menu_bar_items(&ctx, ui);
             });
         });
+        let ctx = self.menu_context(locale, player.is_some());
+        self.extension
+            .borrow_mut()
+            .show_extra_overlays(&ctx, egui_ui.ctx());
     }
 
     fn file_menu(
@@ -210,6 +239,9 @@ impl MenuBar {
         player_exists: bool,
     ) {
         ui.menu_button(text(locale, "file-menu"), |ui| {
+            let ctx = self.menu_context(locale, player_exists);
+            self.extension.borrow_mut().file_menu_top_items(&ctx, ui);
+
             if Button::new(text(locale, "file-menu-open-file"))
                 .shortcut_text(ui.ctx().format_shortcut(&Self::SHORTCUT_OPEN))
                 .ui(ui)
@@ -444,6 +476,8 @@ impl MenuBar {
                     }
                 });
             });
+            let ctx = self.menu_context(locale, player.is_some());
+            self.extension.borrow_mut().view_menu_items(&ctx, ui);
         });
     }
 
@@ -493,6 +527,42 @@ impl MenuBar {
                 dialogs.open_volume_controls();
                 ui.close();
             }
+            ui.separator();
+            ui.add_enabled_ui(player.is_some(), |ui| {
+                let current_speed = player.as_ref().map(|p| p.playback_speed()).unwrap_or(1.0);
+                let speed_label = if (current_speed - 1.0).abs() < 1e-6 {
+                    text(locale, "controls-menu-speed").into_owned()
+                } else {
+                    format!(
+                        "{} (x{})",
+                        text(locale, "controls-menu-speed"),
+                        format_speed(current_speed)
+                    )
+                };
+                ui.menu_button(speed_label, |ui| {
+                    for (label, speed) in [
+                        ("x0.1", 0.1),
+                        ("x0.2", 0.2),
+                        ("x0.5", 0.5),
+                        ("x1", 1.0),
+                        ("x2", 2.0),
+                        ("x5", 5.0),
+                        ("x10", 10.0),
+                    ] {
+                        let clicked = if (current_speed - speed).abs() < 1e-6 {
+                            ui.checkbox(&mut true, label).clicked()
+                        } else {
+                            ui.button(label).clicked()
+                        };
+                        if clicked {
+                            ui.close();
+                            if let Some(player) = player {
+                                player.set_playback_speed(speed);
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -531,5 +601,13 @@ impl MenuBar {
     fn export_bundle(&self, ui: &egui::Ui) {
         let _ = self.event_loop.send_event(RuffleEvent::ExportBundle);
         ui.close();
+    }
+}
+
+fn format_speed(speed: f64) -> String {
+    if (speed - speed.round()).abs() < 1e-6 {
+        format!("{}", speed.round() as i64)
+    } else {
+        format!("{speed:.1}")
     }
 }

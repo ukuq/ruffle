@@ -292,8 +292,6 @@ export enum DeviceFontRenderer {
      *
      * It cannot access device fonts and uses fonts provided in the
      * configuration and the default Noto Sans font as a fallback.
-     *
-     * This is the default method.
      */
     Embedded = "embedded",
 
@@ -302,7 +300,7 @@ export enum DeviceFontRenderer {
      *
      * It can access and render device fonts, glyphs are rendered as bitmaps.
      *
-     * This is an experimental method and some features might not work properly.
+     * This is the default method. Some features might not work properly.
      */
     Canvas = "canvas",
 }
@@ -325,6 +323,9 @@ export enum BackgroundExecutionMode {
 
 /**
  * Represents a host, port and proxyUrl. Used when a SWF file tries to use a Socket.
+ * A proxy with `host: "*"` and `port: 0` is used as a fallback for sockets
+ * without an exact match. When a fallback proxy is used, Ruffle appends the
+ * requested socket target as `host` and `port` query parameters.
  */
 export interface SocketProxy {
     /**
@@ -338,6 +339,26 @@ export interface SocketProxy {
 
     /**
      * The proxy URL to use when SWF file tries to connect to the specified host and port.
+     */
+    proxyUrl: string;
+}
+
+/**
+ * Represents an origin and proxyUrl. Used when a SWF file tries to make an HTTP
+ * request that should be tunneled through a proxy.
+ *
+ * A proxy with `origin: "*"` is used as a fallback for HTTP requests without an
+ * exact origin match. Ruffle appends the requested target as a `url` query
+ * parameter to the proxy URL.
+ */
+export interface HttpProxy {
+    /**
+     * Origin used by the SWF, for example `https://example.com`.
+     */
+    origin: string;
+
+    /**
+     * The proxy URL to use for matching HTTP requests.
      */
     proxyUrl: string;
 }
@@ -740,6 +761,20 @@ export interface BaseLoadOptions {
     socketProxy?: Array<SocketProxy>;
 
     /**
+     * An array of HttpProxy objects.
+     *
+     * When a SWF tries to make an HTTP request, Ruffle will search for a
+     * matching HttpProxy object in this array and fetch the proxy URL instead,
+     * appending the original target URL as a `url` query parameter.
+     *
+     * When none are found, Ruffle will fetch the original URL normally.
+     * When multiple matching HttpProxy objects exist, the first one is used.
+     *
+     * @default []
+     */
+    httpProxy?: Array<HttpProxy>;
+
+    /**
      * An array of font URLs to eagerly load and provide to Ruffle.
      *
      * These will be fetched by the browser as part of the loading of Flash content, which may slow down load times.
@@ -829,7 +864,7 @@ export interface BaseLoadOptions {
     /**
      * Specify how device fonts should be rendered.
      *
-     * @default DeviceFontRenderer.Embedded
+     * @default DeviceFontRenderer.Canvas
      */
     deviceFontRenderer?: DeviceFontRenderer;
 

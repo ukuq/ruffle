@@ -2,6 +2,7 @@
 
 use ruffle_core::events::PlayerNotification;
 use ruffle_frontend_utils::content::ContentDescriptor;
+use std::any::Any;
 
 use crate::gui::DialogDescriptor;
 use crate::player::{LaunchOptions, PlayerRunnable};
@@ -48,4 +49,7 @@ pub enum RuffleEvent {
 
     /// Export Ruffle Bundle from currently playing content and open save dialog.
     ExportBundle,
+
+    /// Custom event dispatched to the active [`DesktopExtension`].
+    Extension(Box<dyn Any + Send>),
 }

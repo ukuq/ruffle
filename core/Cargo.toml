@@ -79,6 +79,7 @@ workspace = true
 version = "0.4.70"
 
 [features]
+demo120 = []
 default = []
 lzma = ["lzma-rs", "swf/lzma"]
 avm2_debug = []

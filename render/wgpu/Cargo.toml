@@ -12,6 +12,7 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+web-time = "1.1.0"
 wgpu = { workspace = true, features = ["naga-ir"] }
 tracing = { workspace = true }
 ruffle_render = { path = "..", features = ["tessellator", "wgpu"] }

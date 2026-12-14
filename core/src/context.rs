@@ -193,6 +193,15 @@ pub struct UpdateContext<'gc> {
     /// The instant at which the SWF was launched.
     pub start_time: Instant,
 
+    /// Accumulated virtual timer milliseconds at `virtual_clock_anchor`.
+    pub virtual_clock_base_ms: f64,
+
+    /// Real instant when `playback_speed` was last changed.
+    pub virtual_clock_anchor: Instant,
+
+    /// Current playback speed multiplier (`1.0` = normal speed).
+    pub playback_speed: f64,
+
     /// The instant at which the current update started.
     pub update_start: Instant,
 
@@ -470,6 +479,15 @@ impl<'gc> UpdateContext<'gc> {
 }
 
 impl<'gc> UpdateContext<'gc> {
+    /// Returns elapsed virtual milliseconds since launch, scaled by `playback_speed`.
+    pub fn timer_millis(&self) -> u32 {
+        let real_elapsed_ms = Instant::now()
+            .duration_since(self.virtual_clock_anchor)
+            .as_secs_f64()
+            * 1000.0;
+        (self.virtual_clock_base_ms + real_elapsed_ms * self.playback_speed).max(0.0) as u32
+    }
+
     /// Convenience method to retrieve the current GC context. Note that explicitly writing
     /// `self.gc_context` can be sometimes necessary to satisfy the borrow checker.
     #[inline(always)]
@@ -578,6 +596,8 @@ impl Default for ActionQueue<'_> {
 /// As a convenience, this type can be deref-coerced to `Mutation<'gc>`, but note that explicitly
 /// writing `context.gc()` can be sometimes necessary to satisfy the borrow checker.
 pub struct RenderContext<'a, 'gc> {
+    #[cfg(feature = "demo120")]
+    pub(crate) motion_sample: Option<&'a mut crate::motion::MotionPlan>,
     /// The renderer, used by the display objects to register themselves.
     pub renderer: &'a mut dyn RenderBackend,
 
@@ -586,6 +606,12 @@ pub struct RenderContext<'a, 'gc> {
 
     /// Any offscreen draws that should be used to redraw a cacheAsBitmap
     pub cache_draws: &'a mut Vec<BitmapCacheEntry>,
+
+    /// Number of no-filter bitmap cache rebuilds already allowed this frame.
+    pub bitmap_cache_rebuilds_used: &'a mut usize,
+
+    /// Number of filtered bitmap cache rebuilds this frame.
+    pub bitmap_cache_filtered_rebuilds: &'a mut u64,
 
     /// The GC context, used to perform any `Gc` writes that must occur during rendering.
     pub gc_context: &'gc Mutation<'gc>,
