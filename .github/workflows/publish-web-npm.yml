@@ -1,0 +1,203 @@
+name: Publish Web Selfhosted npm Tarball
+
+on:
+  push:
+    tags:
+      - 'web-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. web-v0.8.0-20261223; leave empty for auto date+sha)'
+        required: false
+        default: ''
+        type: string
+      dual_wasm:
+        description: 'Build both SIMD and MVP WebAssembly variants (slower, wider old-browser support)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-web-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish @ukuq/ruffle (.tgz)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE_VERSION="$(node -p 'JSON.parse(require("fs").readFileSync("web/packages/selfhosted/package.json", "utf8")).version')"
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          DATE_STAMP="$(date -u +%Y%m%d)"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="web-v${BASE_VERSION}-${DATE_STAMP}-${SHORT_SHA}"
+          fi
+
+          # Derive valid SemVer for package.json version from tag.
+          RAW_VER="${TAG#web-v}"
+          RAW_VER="${RAW_VER#v}"
+          if [[ "${RAW_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            PKG_VERSION="${RAW_VER}"
+          else
+            PKG_VERSION="${BASE_VERSION}-${DATE_STAMP}.${SHORT_SHA}"
+          fi
+
+          WASM_BINDGEN_VERSION="$(awk -F'"' '/^wasm-bindgen[[:space:]]*=/{ gsub(/^=/, "", $2); print $2; exit }' Cargo.toml)"
+          if [[ -z "${WASM_BINDGEN_VERSION}" ]]; then
+            echo "::error::Failed to parse wasm-bindgen version from Cargo.toml"
+            exit 1
+          fi
+
+          echo "Tag:                  ${TAG}"
+          echo "Package version:      ${PKG_VERSION}"
+          echo "wasm-bindgen version: ${WASM_BINDGEN_VERSION}"
+
+          {
+            echo "tag=${TAG}"
+            echo "pkg_version=${PKG_VERSION}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "wasm_bindgen_version=${WASM_BINDGEN_VERSION}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: rust-src
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: web-selfhosted-wasm
+
+      - name: Cache wasm-bindgen-cli
+        id: cache-wasm-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.meta.outputs.wasm_bindgen_version }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked wasm-bindgen-cli --version "${{ steps.meta.outputs.wasm_bindgen_version }}"
+
+      - name: Install wasm-opt
+        uses: sigoden/install-binary@v1
+        with:
+          repo: WebAssembly/binaryen
+          tag: version_133
+          name: wasm-opt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        shell: bash
+        run: npm ci
+
+      - name: Build ruffle-core and ruffle-selfhosted
+        working-directory: web
+        shell: bash
+        env:
+          BUILD_WASM_MVP: ${{ inputs.dual_wasm == true && 'true' || '' }}
+        run: |
+          set -euo pipefail
+          npm run build --workspace=ruffle-core
+          npm run build --workspace=ruffle-selfhosted
+
+      - name: Pack @ukuq/ruffle npm tarball
+        id: pack
+        shell: bash
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${PWD}/web/packages/selfhosted/dist"
+          OUT_DIR="${PWD}/release-dist"
+          mkdir -p "${OUT_DIR}"
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const pkgPath = path.join(process.argv[1], "package.json");
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            pkg.name = "@ukuq/ruffle";
+            pkg.version = process.env.PKG_VERSION;
+            pkg.homepage = `https://github.com/${process.env.REPO_NAME}`;
+            pkg.bugs = `https://github.com/${process.env.REPO_NAME}/issues`;
+            pkg.repository = {
+              type: "git",
+              url: `git+https://github.com/${process.env.REPO_NAME}.git`,
+            };
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+          ' "${DIST_DIR}"
+
+          TARBALL_NAME="$(cd "${DIST_DIR}" && npm pack --pack-destination "${OUT_DIR}" | tail -n 1)"
+          if [[ ! -f "${OUT_DIR}/${TARBALL_NAME}" ]]; then
+            echo "::error::Expected tarball not found: ${OUT_DIR}/${TARBALL_NAME}"
+            exit 1
+          fi
+
+          (cd "${OUT_DIR}" && sha256sum "${TARBALL_NAME}" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -lh "${OUT_DIR}"
+
+          echo "tarball_name=${TARBALL_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: '@ukuq/ruffle ${{ steps.meta.outputs.pkg_version }}'
+          generate_release_notes: true
+          body: |
+            ### `@ukuq/ruffle` Web Selfhosted npm Tarball
+
+            - **Commit**: `${{ steps.meta.outputs.short_sha }}`
+            - **Package version**: `${{ steps.meta.outputs.pkg_version }}`
+            - **Tarball**: `${{ steps.pack.outputs.tarball_name }}`
+
+            ### 安装方式（无需 Token / 无需 `.npmrc`）
+
+            在 `package.json` 中直接依赖（可作为 `@ukuq/ruffle`，或直接覆盖原 `@ruffle-rs/ruffle`）：
+
+            ```json
+            "@ukuq/ruffle": "https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/${{ steps.pack.outputs.tarball_name }}"
+            ```
+
+            ```bash
+            npm i "https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/${{ steps.pack.outputs.tarball_name }}"
+            ```
+          files: |
+            release-dist/*.tgz
+            release-dist/SHA256SUMS.txt

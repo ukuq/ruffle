@@ -8,6 +8,8 @@ TEST_DIRECTORIES = {
     "date_xml_edge_cases",
     "malformed_xml",
     "date_constructor_throws",
+    "unsupported_value",
+    "ecma_array_length",
 }
 
 

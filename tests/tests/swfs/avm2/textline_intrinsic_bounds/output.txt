@@ -1,0 +1,10 @@
+fresh-max specified=1000000 textWidth=80 width=80 rect=(x=0, y=-16, w=80, h=20) holderRect=(x=0, y=0, w=300, h=80)
+CENTER 450
+SPACES " a" (x=0, y=-16, w=40, h=20)
+SPACES "a " (x=0, y=-16, w=20, h=20)
+SPACES " " (x=0, y=-16, w=0, h=20)
+SPACES "abab abab abab abab abab abab" (x=0, y=-16, w=579.9, h=20)
+EXACT (x=0, y=-16, w=40, h=20)
+FRESH 1000 specified=1000 textWidth=80 width=80 rect=(x=0, y=-16, w=80, h=20)
+recreated-max specified=1000000 textWidth=40 width=40 rect=(x=0, y=-16, w=40, h=20) holderRect=(x=0, y=-16, w=300, h=96)
+next-frame specified=1000000 textWidth=40 width=40 rect=(x=0, y=-16, w=40, h=20) holderRect=(x=0, y=-16, w=300, h=96)

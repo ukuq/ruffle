@@ -10,7 +10,7 @@ mod text_render_settings;
 pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
 pub use font_descriptor::FontDescriptor;
 pub use font_face::{FontFace, FontFileData};
-pub use font_like::{EvalParameters, FontLike, GlyphResolution};
+pub use font_like::{EvalParameters, FontLike, GlyphResolution, is_zero_width_ignorable};
 pub use font_renderer::FontRenderer;
 pub use font_renderer::FontRendererGlyphSource;
 pub use font_set::FontSet;
@@ -20,6 +20,7 @@ pub use text_render_settings::TextRenderSettings;
 use crate::font::glyph::GlyphRef;
 use crate::string::WStr;
 use gc_arena::{Collect, Gc, Mutation};
+use ruffle_macros::Avm2Enum;
 use ruffle_render::backend::RenderBackend;
 use std::hash::{Hash, Hasher};
 use swf::Twips;
@@ -148,14 +149,21 @@ impl GlyphSource {
     }
 
     pub fn get_by_code_point(&self, code_point: char) -> Option<GlyphRef<'_>> {
+        self.get_by_code_point_with_variation(code_point, None)
+    }
+
+    pub fn get_by_code_point_with_variation(
+        &self,
+        code_point: char,
+        variation: Option<char>,
+    ) -> Option<GlyphRef<'_>> {
         match self {
             GlyphSource::Memory {
                 glyphs,
                 code_point_to_glyph,
                 ..
             } => {
-                // TODO: Properly handle UTF-16/out-of-bounds code points.
-                let code_point = code_point as u16;
+                let code_point = u16::try_from(code_point).ok()?;
                 if let Some(index) = code_point_to_glyph.get(&code_point) {
                     glyphs.get(*index).map(GlyphRef::Direct)
                 } else {
@@ -164,7 +172,7 @@ impl GlyphSource {
             }
             GlyphSource::FontFace { face, .. } => face.get_glyph(code_point).map(GlyphRef::Direct),
             GlyphSource::ExternalRenderer(glyph_source) => {
-                glyph_source.get_by_code_point(code_point)
+                glyph_source.get_by_code_point_with_variation(code_point, variation)
             }
             GlyphSource::Empty => None,
         }
@@ -228,11 +236,14 @@ impl GlyphSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Collect, Hash)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Collect, Hash, Avm2Enum)]
 #[collect(require_static)]
 pub enum FontType {
+    #[avm2_variant("embedded")]
     Embedded,
+    #[avm2_variant("embeddedCFF")]
     EmbeddedCFF,
+    #[avm2_variant("device")]
     Device,
 }
 
@@ -347,16 +358,63 @@ impl<'gc> Font<'gc> {
         )))
     }
 
-    pub fn from_swf_tag(
+    pub fn from_font1_tag(
         gc_context: &Mutation<'gc>,
         renderer: &mut dyn RenderBackend,
-        tag: swf::Font,
+        tag: swf::Font1,
+    ) -> Font<'gc> {
+        let glyphs: Vec<_> = tag
+            .glyphs
+            .into_iter()
+            .map(|shape_records| {
+                let glyph = Glyph::from_swf(
+                    '\0',
+                    swf::Glyph {
+                        shape_records,
+                        code: 0,
+                        advance: 0,
+                        bounds: None,
+                    },
+                );
+                glyph.glyph_render_data(renderer);
+                glyph
+            })
+            .collect();
+
+        Font(Gc::new(
+            gc_context,
+            FontData {
+                glyphs: if glyphs.is_empty() {
+                    GlyphSource::Empty
+                } else {
+                    GlyphSource::Memory {
+                        glyphs,
+                        code_point_to_glyph: fnv::FnvHashMap::default(),
+                        kerning_pairs: fnv::FnvHashMap::default(),
+                        metrics: FontMetrics {
+                            scale: 1024.0, // Use same scale as DefineFont2
+                            ..FontMetrics::ZERO
+                        },
+                    }
+                },
+                descriptor: FontDescriptor::from_parts("", false, false),
+                font_type: FontType::Embedded,
+                has_layout: false,
+                is_define_font_1: true,
+            },
+        ))
+    }
+
+    pub fn from_font2_tag(
+        gc_context: &Mutation<'gc>,
+        renderer: &mut dyn RenderBackend,
+        tag: swf::Font2,
         encoding: &'static swf::Encoding,
         font_type: FontType,
     ) -> Font<'gc> {
         let mut code_point_to_glyph = fnv::FnvHashMap::default();
 
-        let descriptor = FontDescriptor::from_swf_tag(&tag, encoding);
+        let descriptor = FontDescriptor::from_font2_tag(&tag, encoding);
         let (ascent, descent, leading) = if let Some(layout) = &tag.layout {
             (layout.ascent as i32, layout.descent as i32, layout.leading)
         } else {
@@ -395,7 +453,7 @@ impl<'gc> Font<'gc> {
             fnv::FnvHashMap::default()
         };
 
-        // DefineFont3 stores coordinates at 20x the scale of DefineFont1/2.
+        // DefineFont3 stores coordinates at 20x the scale of DefineFont2.
         // (SWF19 p.164)
         let scale = if tag.version >= 3 { 20480.0 } else { 1024.0 };
         Font(Gc::new(
@@ -419,7 +477,7 @@ impl<'gc> Font<'gc> {
                 descriptor,
                 font_type,
                 has_layout: tag.layout.is_some(),
-                is_define_font_1: tag.version == 1,
+                is_define_font_1: false,
             },
         ))
     }
@@ -445,9 +503,7 @@ impl<'gc> Font<'gc> {
         } else {
             Ok(Self::empty_font(
                 gc_context,
-                &name,
-                tag.is_bold,
-                tag.is_italic,
+                descriptor,
                 FontType::EmbeddedCFF,
             ))
         }
@@ -472,13 +528,9 @@ impl<'gc> Font<'gc> {
 
     pub fn empty_font(
         gc_context: &Mutation<'gc>,
-        name: &str,
-        is_bold: bool,
-        is_italic: bool,
+        descriptor: FontDescriptor,
         font_type: FontType,
     ) -> Font<'gc> {
-        let descriptor = FontDescriptor::from_parts(name, is_bold, is_italic);
-
         Font(Gc::new(
             gc_context,
             FontData {
@@ -518,6 +570,16 @@ impl<'gc> Font<'gc> {
         self.0.glyphs.get_by_code_point(c)
     }
 
+    /// Returns a glyph entry by character with an optional presentation
+    /// variation selector (e.g. `U+FE0F`).
+    pub fn get_glyph_for_char_with_variation(
+        &self,
+        c: char,
+        variation: Option<char>,
+    ) -> Option<GlyphRef<'_>> {
+        self.0.glyphs.get_by_code_point_with_variation(c, variation)
+    }
+
     /// Determine if this font contains all the glyphs within a given string.
     pub fn has_glyphs_for_str(self, target_str: &WStr) -> bool {
         for character in target_str.chars() {
@@ -545,11 +607,72 @@ impl<'gc> Font<'gc> {
     pub fn sweep_caches(&self) {
         self.0.glyphs.sweep_caches();
     }
+
+    /// Immediately drops cached GPU `ShapeHandle`s for embedded SWF glyphs
+    /// (called when unloading a SWF library).
+    pub fn evict_all_swf_glyph_handles(self) -> usize {
+        match &self.0.glyphs {
+            GlyphSource::Memory { glyphs, .. } => {
+                glyphs.iter().filter(|g| g.evict_gpu_handle()).count()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Bounded per-frame idle eviction for either embedded SWF glyphs (`is_font_face == false`)
+    /// or `FontFace` device font glyphs (`is_font_face == true`).
+    /// Returns `(scanned, evicted)`.
+    pub fn evict_idle_glyphs_bounded(
+        self,
+        is_font_face: bool,
+        now_ms: u64,
+        idle_ms: u64,
+        cursor: &mut usize,
+        max_scan: usize,
+        max_evict: usize,
+    ) -> (usize, usize) {
+        if max_scan == 0 || max_evict == 0 {
+            return (0, 0);
+        }
+        match &self.0.glyphs {
+            GlyphSource::Memory { glyphs, .. } if !is_font_face => {
+                let len = glyphs.len();
+                if len == 0 {
+                    return (0, 0);
+                }
+                let mut scanned = 0;
+                let mut evicted = 0;
+                let limit = max_scan.min(len);
+                let mut idx = *cursor % len;
+                while scanned < limit && evicted < max_evict {
+                    if glyphs[idx].evict_gpu_handle_if_idle(now_ms, idle_ms) {
+                        evicted += 1;
+                    }
+                    scanned += 1;
+                    idx = (idx + 1) % len;
+                }
+                *cursor = idx;
+                (scanned, evicted)
+            }
+            GlyphSource::FontFace { face, .. } if is_font_face => {
+                face.evict_idle_glyphs_bounded(now_ms, idle_ms, cursor, max_scan, max_evict)
+            }
+            _ => (0, 0),
+        }
+    }
 }
 
 impl<'gc> FontLike<'gc> for Font<'gc> {
     fn resolve_glyph(&self, c: char) -> Option<GlyphResolution<'_, 'gc>> {
-        self.get_glyph_for_char(c)
+        self.resolve_glyph_with_variation(c, None)
+    }
+
+    fn resolve_glyph_with_variation(
+        &self,
+        c: char,
+        variation: Option<char>,
+    ) -> Option<GlyphResolution<'_, 'gc>> {
+        self.get_glyph_for_char_with_variation(c, variation)
             .map(|glyph| GlyphResolution::new(glyph, *self))
     }
 

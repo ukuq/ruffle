@@ -40,7 +40,7 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_macros::istr;
+use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::matrix::Matrix;
@@ -55,12 +55,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::interactive::Avm2MousePick;
 
 /// The kind of autosizing behavior an `EditText` should have, if any
-#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq, Avm2Enum)]
 #[collect(no_drop)]
 pub enum AutoSizeMode {
+    #[avm2_variant("none")]
     None,
+    #[avm2_variant("left")]
     Left,
+    #[avm2_variant("center")]
     Center,
+    #[avm2_variant("right")]
     Right,
 }
 
@@ -258,7 +262,7 @@ impl<'gc> EditText<'gc> {
     ///
     /// See <https://open-flash.github.io/mirrors/as2-language-reference/TextFormat.html#getTextExtent()>.
     /// See <https://help.adobe.com/en_US/FlashPlatform/reference/actionscript/3/flash/text/TextLineMetrics.html>.
-    const GUTTER: Twips = Twips::new(40);
+    pub(crate) const GUTTER: Twips = Twips::new(40);
 
     /// Creates a new `EditText` from an SWF `DefineEditText` tag.
     pub fn from_swf_tag(
@@ -792,7 +796,8 @@ impl<'gc> EditText<'gc> {
 
     fn device_font_scale_x(self) -> f32 {
         let m = self.local_to_global_matrix();
-        m.d / m.a
+        // The y scale over the x scale. Unlike d / a, it's defined at a quarter turn.
+        m.determinant() / (m.a * m.a + m.b * m.b)
     }
 
     /// Returns the matrix for transforming from layout
@@ -1304,17 +1309,22 @@ impl<'gc> EditText<'gc> {
                 |pos, transform, glyph, advance, x| {
                     if glyph.renderable(context) {
                         // If it's highlighted, override the color.
-                        if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
-                            let color_transform = match context.player_runtime {
-                                PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
-                                PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                        let use_native_color = glyph.has_native_color();
+                        let selected = matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos));
+                        if selected || use_native_color {
+                            // Selected text overrides color based on runtime; native-color
+                            // glyphs already carry their own fill colors.
+                            let color_transform = if use_native_color {
+                                ColorTransform::IDENTITY
+                            } else {
+                                match context.player_runtime {
+                                    PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
+                                    PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                                }
                             };
-                            context.transform_stack.push(&Transform {
-                                matrix: transform.matrix,
-                                color_transform,
-                                perspective_projection: transform.perspective_projection,
-                                tz: transform.tz,
-                            });
+                            let mut glyph_transform = transform.clone();
+                            glyph_transform.color_transform = color_transform;
+                            context.transform_stack.push(&glyph_transform);
                         } else {
                             context.transform_stack.push(transform);
                         }
@@ -2686,7 +2696,10 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         self.apply_autosize_bounds();
 
-        if !context.is_offscreen
+        // FTE `TextLine` owns a detached `EditText` fallback and performs
+        // world-space culling using its own display-tree transform.
+        if !self.is_fte()
+            && !context.is_offscreen
             && !self
                 .world_bounds(BoundsMode::Engine)
                 .intersects(&context.stage.view_bounds())
@@ -2742,16 +2755,23 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
             }
         }
 
-        context.commands.push_mask();
+        // FTE `TextLine` does not clip glyphs to an internal TextField box,
+        // and its layout width can be as large as `TextLine.MAX_LINE_WIDTH`.
+        let mask = if !self.is_fte() {
+            context.commands.push_mask();
 
-        let mask_bounds = self.0.bounds.get().grow_x(-Self::GUTTER);
-        let mask = Matrix::create_box_from_rectangle(&mask_bounds);
+            let mask_bounds = self.0.bounds.get().grow_x(-Self::GUTTER);
+            let mask = Matrix::create_box_from_rectangle(&mask_bounds);
 
-        context.commands.draw_rect(
-            Color::WHITE,
-            context.transform_stack.transform().matrix * mask,
-        );
-        context.commands.activate_mask();
+            context.commands.draw_rect(
+                Color::WHITE,
+                context.transform_stack.transform().matrix * mask,
+            );
+            context.commands.activate_mask();
+            Some(mask)
+        } else {
+            None
+        };
 
         context.transform_stack.push(&Transform {
             matrix: self.layout_to_local_matrix(),
@@ -2769,12 +2789,14 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
 
         context.transform_stack.pop();
 
-        context.commands.deactivate_mask();
-        context.commands.draw_rect(
-            Color::WHITE,
-            context.transform_stack.transform().matrix * mask,
-        );
-        context.commands.pop_mask();
+        if let Some(mask) = mask {
+            context.commands.deactivate_mask();
+            context.commands.draw_rect(
+                Color::WHITE,
+                context.transform_stack.transform().matrix * mask,
+            );
+            context.commands.pop_mask();
+        }
 
         if let Some(draw_caret_command) = render_state.draw_caret_command {
             context.commands.commands.push(draw_caret_command);

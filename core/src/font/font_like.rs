@@ -56,12 +56,43 @@ impl<'a, 'gc> GlyphResolution<'a, 'gc> {
     }
 }
 
+/// Returns `true` for Unicode variation selectors and zero-width format controls
+/// that must never contribute a visible advance width on their own (e.g., `U+FE0F`
+/// in `Segoe UI Emoji` carries a 1.37em empty advance in its `hmtx` table).
+#[inline]
+pub fn is_zero_width_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+#[inline]
+fn is_presentation_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE0E}' | '\u{FE0F}')
+}
+
 pub trait FontLike<'gc> {
     /// Resolve a glyph for a char.
     ///
     /// The resolution contains information about the glyph and the font that
     /// provided the glyph.
     fn resolve_glyph(&self, c: char) -> Option<GlyphResolution<'_, 'gc>>;
+
+    /// Resolve a glyph for a char together with an optional presentation
+    /// variation selector (e.g. `U+FE0F` for color emoji presentation).
+    fn resolve_glyph_with_variation(
+        &self,
+        c: char,
+        variation: Option<char>,
+    ) -> Option<GlyphResolution<'_, 'gc>> {
+        let _ = variation;
+        self.resolve_glyph(c)
+    }
 
     /// Returns whether this font contains kerning information.
     fn has_kerning_info(&self) -> bool;
@@ -110,14 +141,25 @@ pub trait FontLike<'gc> {
             self.has_kerning_info() && (self.font_type().is_device() || params.kerning);
 
         let mut x = Twips::ZERO;
+        // FTE uses fractional glyph advances. Round positions, rather than each advance,
+        // to avoid accumulating a one-twip error for every fractional-width glyph.
+        let mut fte_x = 0.0_f64;
         while let Some((pos, c)) = char_indices.next() {
-            if let Some(resolution) = self.resolve_glyph(c) {
+            if is_zero_width_ignorable(c) {
+                glyph_func(pos, &transform, Glyph::empty(c).as_ref(), Twips::ZERO, x);
+                continue;
+            }
+
+            let next_char = char_indices.peek().map(|(_, ch)| *ch);
+            let variation = next_char.filter(|ch| is_presentation_variation_selector(*ch));
+
+            if let Some(resolution) = self.resolve_glyph_with_variation(c, variation) {
                 let glyph = resolution.glyph;
                 let scale = params.height.get() as f32 / resolution.font.scale();
                 let mut advance = glyph.advance();
                 if kerning_enabled {
-                    let next_char = char_indices.peek().map(|(_, ch)| *ch);
                     let kerning = next_char
+                        .filter(|ch| !is_zero_width_ignorable(*ch))
                         .map(|ch| self.get_kerning_offset(c, ch))
                         .unwrap_or_default();
                     advance += kerning;
@@ -132,6 +174,11 @@ pub trait FontLike<'gc> {
                     } else {
                         unspaced_advance
                     }
+                } else if self.font_type() == FontType::EmbeddedCFF {
+                    fte_x += f64::from(advance.get()) * f64::from(params.height.get())
+                        / f64::from(resolution.font.scale())
+                        + f64::from(params.letter_spacing.get());
+                    Twips::new(fte_x.round() as i32) - x
                 } else {
                     Twips::new((advance.get() as f32 * scale) as i32) + params.letter_spacing
                 };
@@ -171,4 +218,104 @@ pub trait FontLike<'gc> {
 
 fn round_to_pixel(t: Twips) -> Twips {
     Twips::from_pixels(t.to_pixels().round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::{FontDescriptor, FontRenderer};
+    use crate::string::WString;
+    use gc_arena::Rootable;
+    use std::cell::RefCell;
+
+    #[derive(Debug)]
+    struct MockEmojiRenderer {
+        calls: RefCell<Vec<(char, Option<char>)>>,
+    }
+
+    impl FontRenderer for MockEmojiRenderer {
+        fn scale(&self) -> f32 {
+            2048.0
+        }
+
+        fn get_font_metrics(&self) -> FontMetrics {
+            FontMetrics {
+                scale: 2048.0,
+                ascent: 1600,
+                descent: 448,
+                leading: 0,
+            }
+        }
+
+        fn has_kerning_info(&self) -> bool {
+            false
+        }
+
+        fn render_glyph(&self, character: char) -> Option<Glyph> {
+            self.render_glyph_with_variation(character, None)
+        }
+
+        fn render_glyph_with_variation(
+            &self,
+            character: char,
+            variation: Option<char>,
+        ) -> Option<Glyph> {
+            self.calls.borrow_mut().push((character, variation));
+            let advance = match (character, variation) {
+                ('\u{1F6E1}', Some('\u{FE0F}')) => Twips::new(2237),
+                ('\u{1F6E1}', None) => Twips::new(2048),
+                ('\u{F6E1}', None) => Twips::new(1024),
+                ('\u{FE0F}', _) => Twips::new(2812),
+                _ => Twips::new(2048),
+            };
+            Some(Glyph::whitespace(character, advance))
+        }
+
+        fn calculate_kerning(&self, _left: char, _right: char) -> Twips {
+            Twips::ZERO
+        }
+    }
+
+    #[test]
+    fn variation_selector_is_zero_width_and_forwarded() {
+        let arena = gc_arena::Arena::<Rootable![Font<'_>]>::new(|mc| {
+            Font::from_renderer(
+                mc,
+                FontDescriptor::from_parts("MockEmoji", false, false),
+                Box::new(MockEmojiRenderer {
+                    calls: RefCell::new(Vec::new()),
+                }),
+            )
+        });
+
+        arena.mutate(|_mc, font| {
+            let params = EvalParameters {
+                height: Twips::from_pixels(20.0),
+                letter_spacing: Twips::ZERO,
+                kerning: false,
+                color: swf::Color::WHITE,
+            };
+
+            // U+1F6E1 + U+FE0F ("🛡️"): variation selector must not add 1.37em advance.
+            let shield = WString::from_utf8("\u{1F6E1}\u{FE0F}");
+            let mut advances = Vec::new();
+            font.evaluate(&shield, params, |_pos, _tx, glyph, adv, _x| {
+                advances.push((glyph.character(), adv));
+            });
+
+            assert_eq!(advances.len(), 2);
+            assert_eq!(advances[0].0, '\u{1F6E1}');
+            assert_eq!(advances[0].1, Twips::from_pixels(22.0));
+            assert_eq!(advances[1], ('\u{FE0F}', Twips::ZERO));
+
+            // Plain U+1F6E1 (without VS16) and BMP U+F6E1 must not collide in the cache.
+            let plain_shield = WString::from_utf8("\u{1F6E1}");
+            let bmp_char = WString::from_utf8("\u{F6E1}");
+            assert_eq!(
+                font.measure(&plain_shield, params),
+                Twips::from_pixels(20.0)
+            );
+            assert_eq!(font.measure(&bmp_char, params), Twips::from_pixels(10.0));
+        });
+    }
 }

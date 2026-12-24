@@ -45,8 +45,8 @@ package flash.text.engine {
         }
 
         public function get unjustifiedTextWidth():Number {
-            stub_getter("flash.text.engine.TextLine", "unjustifiedTextWidth");
-            return this.specifiedWidth;
+            // Justification is not implemented yet; use the measured text width.
+            return this.textWidth;
         }
 
         public native function get textWidth():Number;

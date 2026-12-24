@@ -8,6 +8,8 @@ use crate::avm2::{
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
+use crate::filter_stamp_cache::{StampLookup, build_filter_stamp_key};
+use crate::math_tables::fixed16_sin_cos;
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -25,7 +27,8 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
-use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
+use std::sync::Arc;
+use swf::{CharacterId, Color, ColorTransform, Fixed8, Fixed16, Point, Rectangle, Twips};
 
 mod avm1_button;
 mod avm2_button;
@@ -60,7 +63,7 @@ pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
 pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
-use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
+use ruffle_render::bitmap::{BitmapInfo, PixelRegion, PixelSnapping};
 use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
@@ -87,6 +90,43 @@ use self::loader_display::LoaderDisplayWeak;
 /// Flash isn't very good at always recognising when it should be invalidated,
 /// and there's cases such as changing the blend mode which don't always trigger it.
 ///
+const STAMP_BUCKET_LADDER: [u32; 11] = [32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536];
+
+/// Quantizes a `BitmapCache` texture dimension onto an 11-step reuse ladder
+/// (up to 1536, then 256-aligned, capped at 8190) so dynamically resizing /
+/// filtered objects reuse pooled GPU textures without fragmenting bucket pools.
+pub(crate) fn bucket_stamp_dim(n: u32) -> u32 {
+    let n = n.max(1);
+    for &bucket in &STAMP_BUCKET_LADDER {
+        if n <= bucket {
+            return bucket;
+        }
+    }
+    n.saturating_add(255)
+        .saturating_div(256)
+        .saturating_mul(256)
+        .min(8190)
+}
+
+fn bucket_stamp_dimensions(actual_width: u32, actual_height: u32, swf_version: u8) -> (u32, u32) {
+    if actual_width == 0 || actual_height == 0 {
+        return (actual_width, actual_height);
+    }
+    let bw = bucket_stamp_dim(actual_width);
+    let bh = bucket_stamp_dim(actual_height);
+    let fits = if swf_version > 9 {
+        let total = u64::from(bw).saturating_mul(u64::from(bh));
+        bw < 8191 && bh < 8191 && total < 16_777_215
+    } else {
+        bw < 2880 && bh < 2880
+    };
+    if fits {
+        (bw, bh)
+    } else {
+        (actual_width, actual_height)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BitmapCache {
     /// The `Matrix.a` value that was last used with this cache
@@ -103,6 +143,12 @@ pub struct BitmapCache {
 
     /// The height of the original bitmap, pre-filters
     source_height: u32,
+
+    /// The logical width of the rendered content, post-filters (<= bitmap.width)
+    actual_width: u32,
+
+    /// The logical height of the rendered content, post-filters (<= bitmap.height)
+    actual_height: u32,
 
     /// The offset used to draw the final bitmap (i.e. if a filter increases the size)
     draw_offset: Point<i32>,
@@ -152,34 +198,74 @@ impl BitmapCache {
         self.matrix_d = matrix.d;
         self.source_width = source_width;
         self.source_height = source_height;
+        self.actual_width = actual_width;
+        self.actual_height = actual_height;
         self.draw_offset = draw_offset;
-        if let Some(current) = &mut self.bitmap
-            && current.width == actual_width
-            && current.height == actual_height
-        {
-            return; // No need to resize it
-        }
+
         let acceptable_size = if swf_version > 9 {
-            let total = actual_width * actual_height;
+            let total = u64::from(actual_width).saturating_mul(u64::from(actual_height));
             actual_width < 8191 && actual_height < 8191 && total < 16777215
         } else {
             actual_width < 2880 && actual_height < 2880
         };
 
-        if renderer.is_offscreen_supported()
-            && let Some(actual_width) = NonZero::new(actual_width)
-            && let Some(actual_height) = NonZero::new(actual_height)
-            && acceptable_size
+        if !acceptable_size || actual_width == 0 || actual_height == 0 {
+            self.bitmap = None;
+            return;
+        }
+
+        let (bucket_width, bucket_height) =
+            bucket_stamp_dimensions(actual_width, actual_height, swf_version);
+
+        if let Some(current) = &mut self.bitmap
+            && current.width == bucket_width
+            && current.height == bucket_height
+            && Arc::strong_count(&current.handle.0) == 1
         {
-            let handle = renderer.create_empty_texture(actual_width, actual_height);
+            // A parent may hash this handle before the queued redraw reaches the GPU.
+            // Filter stamp dependencies are weak and don't affect strong_count.
+            crate::filter_stamp_cache::notify_bitmap_handle_mutated(&current.handle);
+            return;
+        }
+
+        if renderer.is_offscreen_supported()
+            && let Some(tex_width) = NonZero::new(bucket_width)
+            && let Some(tex_height) = NonZero::new(bucket_height)
+        {
+            let handle = renderer.create_empty_texture(tex_width, tex_height);
             self.bitmap = handle.ok().map(|handle| BitmapInfo {
-                width: actual_width.get(),
-                height: actual_height.get(),
+                width: tex_width.get(),
+                height: tex_height.get(),
                 handle,
             });
         } else {
             self.bitmap = None;
         }
+    }
+
+    /// Adopts a shared cached bitmap (e.g. from `FilterStampCache`) without
+    /// allocating a new GPU texture.
+    #[expect(clippy::too_many_arguments)]
+    fn adopt_shared_bitmap(
+        &mut self,
+        matrix: Matrix,
+        source_width: u32,
+        source_height: u32,
+        actual_width: u32,
+        actual_height: u32,
+        draw_offset: Point<i32>,
+        bitmap: BitmapInfo,
+    ) {
+        self.matrix_a = matrix.a;
+        self.matrix_b = matrix.b;
+        self.matrix_c = matrix.c;
+        self.matrix_d = matrix.d;
+        self.source_width = source_width;
+        self.source_height = source_height;
+        self.actual_width = actual_width;
+        self.actual_height = actual_height;
+        self.draw_offset = draw_offset;
+        self.bitmap = Some(bitmap);
     }
 
     /// Explicitly clears the cached value and drops any resources.
@@ -268,6 +354,8 @@ pub struct DisplayObjectBase<'gc> {
 
     // The transform of this display object.
     // (Split into several fields for easier access)
+    #[cfg(feature = "demo120")]
+    motion: crate::motion::History,
     matrix: Cell<Matrix>,
     color_transform: Cell<ColorTransform>,
     perspective_projection: Cell<Option<PerspectiveProjection>>,
@@ -276,6 +364,7 @@ pub struct DisplayObjectBase<'gc> {
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
     // when AS requests one of these properties.
+    // The rotation is kept as it was set, and is only normalized when read.
     rotation: Cell<Degrees>,
     scale_x: Cell<Percent>,
     scale_y: Cell<Percent>,
@@ -329,6 +418,8 @@ struct DisplayObjectBaseMut {
     /// If this Display Object should cacheAsBitmap - and if so, the cache itself.
     /// None means not cached, Some means cached.
     cache: Option<BitmapCache>,
+    #[cfg(feature = "demo120")]
+    scroll_motion: Option<Box<crate::motion::History>>,
 }
 
 impl Default for DisplayObjectBase<'_> {
@@ -338,6 +429,8 @@ impl Default for DisplayObjectBase<'_> {
                 filters: Default::default(),
                 blend_shader: None,
                 cache: None,
+                #[cfg(feature = "demo120")]
+                scroll_motion: None,
             }),
             parent: Default::default(),
             place_frame: Default::default(),
@@ -345,6 +438,8 @@ impl Default for DisplayObjectBase<'_> {
             ratio: Default::default(),
             name: Lock::new(None),
             clip_depth: Default::default(),
+            #[cfg(feature = "demo120")]
+            motion: Default::default(),
             matrix: Default::default(),
             color_transform: Default::default(),
             perspective_projection: Default::default(),
@@ -417,8 +512,19 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.matrix.get()
     }
 
-    pub fn set_matrix(&self, matrix: Matrix) {
+    fn write_matrix(&self, matrix: Matrix) {
+        #[cfg(feature = "demo120")]
+        {
+            let old = self.matrix.get();
+            if (old.a, old.b, old.c, old.d) != (matrix.a, matrix.b, matrix.c, matrix.d) {
+                crate::motion::reset(&self.motion);
+            }
+        }
         self.matrix.set(matrix);
+    }
+
+    pub fn set_matrix(&self, matrix: Matrix) {
+        self.write_matrix(matrix);
         self.set_scale_rotation_cached(false);
     }
 
@@ -450,7 +556,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut matrix = self.matrix.get();
         let changed = matrix.tx != x;
         matrix.tx = x;
-        self.matrix.set(matrix);
+        self.write_matrix(matrix);
         self.set_transformed_by_script(true);
         changed
     }
@@ -463,7 +569,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut matrix = self.matrix.get();
         let changed = matrix.ty != y;
         matrix.ty = y;
-        self.matrix.set(matrix);
+        self.write_matrix(matrix);
         self.set_transformed_by_script(true);
         changed
     }
@@ -517,42 +623,25 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn rotation(&self) -> Degrees {
         self.cache_scale_rotation();
-        self.rotation.get()
+        // Normalize into the range of [-180, 180].
+        let mut degrees = f64::from(self.rotation.get()) % 360.0;
+        if degrees < -180.0 {
+            degrees += 360.0
+        } else if degrees > 180.0 {
+            degrees -= 360.0
+        }
+        degrees.into()
     }
 
     fn set_rotation(&self, degrees: Degrees) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
+        // Compared unnormalized, so 360 after 0 rebuilds; NaN always does.
         let changed = self.rotation.get() != degrees;
-        self.rotation.set(degrees);
-
-        // FIXME - this isn't quite correct. In Flash player,
-        // trying to set rotation to NaN does nothing if the current
-        // matrix 'b' and 'd' terms are both zero. However, if one
-        // of those terms is non-zero, then the entire matrix gets
-        // modified in a way that depends on its starting values.
-        // I haven't been able to figure out how to reproduce those
-        // values, so for now, we never modify the matrix if the
-        // rotation is NaN. Hopefully, there are no SWFs depending
-        // on the weird behavior when b or d is non-zero.
-        if degrees.into_radians().is_nan() {
-            return changed;
+        if changed {
+            self.rotation.set(degrees);
+            self.update_matrix_from_scale_rotation();
         }
-
-        let skew = self.skew.get();
-        let cos_x = f64::cos(degrees.into_radians());
-        let sin_x = f64::sin(degrees.into_radians());
-        let cos_y = f64::cos(degrees.into_radians() + skew);
-        let sin_y = f64::sin(degrees.into_radians() + skew);
-        let scale_x = self.scale_x.get().unit();
-        let scale_y = self.scale_y.get().unit();
-        let mut matrix = self.matrix.get();
-        matrix.a = (scale_x * cos_x) as f32;
-        matrix.b = (scale_x * sin_x) as f32;
-        matrix.c = (scale_y * -sin_y) as f32;
-        matrix.d = (scale_y * cos_y) as f32;
-        self.matrix.set(matrix);
-
         changed
     }
 
@@ -561,33 +650,14 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.scale_x.get()
     }
 
-    fn set_scale_x(&self, mut value: Percent) -> bool {
-        let changed = self.scale_x.get() != value;
+    fn set_scale_x(&self, value: Percent) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
-        self.scale_x.set(value);
-
-        // Note - in order to match Flash's behavior, the 'scale_x' field is set to NaN
-        // (which gets reported back to ActionScript), but we treat it as 0 for
-        // the purposes of updating the matrix
-        if value.percent().is_nan() {
-            value = 0.0.into();
+        let changed = self.scale_x.get() != value;
+        if changed {
+            self.scale_x.set(value);
+            self.update_matrix_from_scale_rotation();
         }
-
-        // Similarly, a rotation of `NaN` can be reported to ActionScript, but we
-        // treat it as 0.0 when calculating the matrix
-        let mut rot = self.rotation.get().into_radians();
-        if rot.is_nan() {
-            rot = 0.0;
-        }
-
-        let cos = f64::cos(rot);
-        let sin = f64::sin(rot);
-        let mut matrix = self.matrix.get();
-        matrix.a = (cos * value.unit()) as f32;
-        matrix.b = (sin * value.unit()) as f32;
-        self.matrix.set(matrix);
-
         changed
     }
 
@@ -596,35 +666,55 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.scale_y.get()
     }
 
-    fn set_scale_y(&self, mut value: Percent) -> bool {
-        let changed = self.scale_y.get() != value;
+    fn set_scale_y(&self, value: Percent) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
-        self.scale_y.set(value);
-
-        // Note - in order to match Flash's behavior, the 'scale_y' field is set to NaN
-        // (which gets reported back to ActionScript), but we treat it as 0 for
-        // the purposes of updating the matrix
-        if value.percent().is_nan() {
-            value = 0.0.into();
+        let changed = self.scale_y.get() != value;
+        if changed {
+            self.scale_y.set(value);
+            self.update_matrix_from_scale_rotation();
         }
-
-        // Similarly, a rotation of `NaN` can be reported to ActionScript, but we
-        // treat it as 0.0 when calculating the matrix
-        let mut rot = self.rotation.get().into_radians();
-        if rot.is_nan() {
-            rot = 0.0;
-        }
-
-        let skew = self.skew.get();
-        let cos = f64::cos(rot + skew);
-        let sin = f64::sin(rot + skew);
-        let mut matrix = self.matrix.get();
-        matrix.c = (-sin * value.unit()) as f32;
-        matrix.d = (cos * value.unit()) as f32;
-        self.matrix.set(matrix);
-
         changed
+    }
+
+    /// Rebuilds a, b, c and d from the cached scale, rotation and skew in 16.16 fixed point,
+    /// as FP's scale and rotation setters do.
+    fn update_matrix_from_scale_rotation(&self) {
+        fn to_fixed16(value: f64) -> Fixed16 {
+            // Out of range is MIN even if positive; from_f64 truncates and maps NaN to 0.
+            if value.abs() >= 32768.0 {
+                Fixed16::MIN
+            } else {
+                Fixed16::from_f64(value)
+            }
+        }
+
+        fn fixed16_mul_round(a: Fixed16, b: Fixed16) -> Fixed16 {
+            // FP rounds 16.16 products to nearest, with ties upward.
+            let half = 1 << (Fixed16::FRACTIONAL_BITS - 1);
+            let product =
+                (i64::from(a.get()) * i64::from(b.get()) + half) >> Fixed16::FRACTIONAL_BITS;
+
+            // Only MIN * -1 can overflow; it wraps back to MIN.
+            Fixed16::from_bits(product as i32)
+        }
+
+        let rotation = to_fixed16(self.rotation.get().into());
+        let skew = to_fixed16(self.skew.get().to_degrees());
+        let scale_x = to_fixed16(self.scale_x.get().unit());
+        let scale_y = to_fixed16(self.scale_y.get().unit());
+
+        let (sin_x, cos_x) = fixed16_sin_cos(rotation);
+        // Wraps like FP; visible past +-32768 deg.
+        let (sin_y, cos_y) = fixed16_sin_cos(rotation.wrapping_add(skew));
+
+        let mut matrix = self.matrix.get();
+        matrix.a = fixed16_mul_round(cos_x, scale_x).to_f32();
+        matrix.b = fixed16_mul_round(sin_x, scale_x).to_f32();
+        // Negate in 16.16 so -32768 stays -32768, as in FP.
+        matrix.c = fixed16_mul_round(sin_y, scale_y).wrapping_neg().to_f32();
+        matrix.d = fixed16_mul_round(cos_y, scale_y).to_f32();
+        self.write_matrix(matrix);
     }
 
     fn name(&self) -> Option<AvmString<'gc>> {
@@ -679,6 +769,11 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
+        #[cfg(feature = "demo120")]
+        if !DisplayObject::option_ptr_eq(this.parent.get(), parent) {
+            crate::motion::reset(&this.motion);
+            this.cell.borrow_mut().scroll_motion = None;
+        }
         unlock!(this, Self, parent).set(parent)
     }
 
@@ -733,6 +828,11 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_visible(&self, value: bool) -> bool {
         let changed = self.visible() != value;
+        #[cfg(feature = "demo120")]
+        if changed {
+            crate::motion::reset(&self.motion);
+            self.cell.borrow_mut().scroll_motion = None;
+        }
         self.set_flag(DisplayObjectFlags::VISIBLE, value);
         changed
     }
@@ -958,11 +1058,659 @@ impl BoundsMode {
 
 struct DrawCacheInfo {
     bitmap: BitmapInfo,
+    actual_width: u32,
+    actual_height: u32,
     dirty: bool,
     base_transform: Transform,
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
     filters: Vec<Filter>,
+}
+
+#[derive(Clone, Copy)]
+struct ScalingGridAxis {
+    source: [Twips; 4],
+    dest: [Twips; 4],
+}
+
+struct ScalingGridInfo {
+    object_matrix_inverse: Matrix,
+    x: ScalingGridAxis,
+    y: ScalingGridAxis,
+}
+
+fn scale_twips(value: Twips, scale: f32) -> Twips {
+    Twips::new(
+        (value.get() as f32 * scale)
+            .round()
+            .clamp(i32::MIN as f32, i32::MAX as f32) as i32,
+    )
+}
+
+fn twips_from_f32(value: f32) -> Twips {
+    Twips::new(value.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32)
+}
+
+fn scaling_grid_axis(
+    scale: f32,
+    translate: Twips,
+    outer_min: Twips,
+    inner_min: Twips,
+    inner_max: Twips,
+    outer_max: Twips,
+) -> ScalingGridAxis {
+    let source = [outer_min, inner_min, inner_max, outer_max];
+    let dest_outer_min = translate + scale_twips(outer_min, scale);
+    let dest_outer_max = translate + scale_twips(outer_max, scale);
+    let leading_width = inner_min - outer_min;
+    let trailing_width = outer_max - inner_max;
+
+    // When the scaled target span is smaller than the combined fixed corners
+    // (leading + trailing), collapse the center slice to zero and shrink both
+    // corners proportionally so they stay within [dest_outer_min, dest_outer_max]
+    // instead of inverting and overshooting outside the object bounds.
+    let dest_span = (i64::from(dest_outer_max.get()) - i64::from(dest_outer_min.get())).abs();
+    let leading_i64 = i64::from(leading_width.get()).max(0);
+    let trailing_i64 = i64::from(trailing_width.get()).max(0);
+    let fixed_span = leading_i64 + trailing_i64;
+    let (eff_leading, eff_trailing) = if fixed_span > 0 && dest_span < fixed_span {
+        let ratio = dest_span as f64 / fixed_span as f64;
+        let clamped_leading = ((leading_i64 as f64 * ratio).round() as i64).clamp(0, dest_span);
+        let clamped_trailing = dest_span - clamped_leading;
+        (
+            Twips::new(clamped_leading as i32),
+            Twips::new(clamped_trailing as i32),
+        )
+    } else {
+        (leading_width, trailing_width)
+    };
+
+    let dest = if scale >= 0.0 {
+        [
+            dest_outer_min,
+            dest_outer_min + eff_leading,
+            dest_outer_max - eff_trailing,
+            dest_outer_max,
+        ]
+    } else {
+        [
+            dest_outer_min,
+            dest_outer_min - eff_leading,
+            dest_outer_max + eff_trailing,
+            dest_outer_max,
+        ]
+    };
+
+    ScalingGridAxis { source, dest }
+}
+
+fn scaling_grid_info(this: DisplayObject<'_>, options: &RenderOptions) -> Option<ScalingGridInfo> {
+    // scale9Grid is a replacement for the object's own 2D scale. Other callers
+    // such as BitmapData.draw can deliberately skip the object's matrix.
+    if !options.apply_transform || !options.apply_matrix || this.scroll_rect().is_some() {
+        return None;
+    }
+
+    let grid = this.scaling_grid();
+    if !grid.is_valid()
+        || grid.x_min >= grid.x_max
+        || grid.y_min >= grid.y_max
+        || this.base().perspective_projection.get().is_some()
+    {
+        return None;
+    }
+
+    let object_matrix = this.base().matrix();
+    // Parent transforms can still rotate/skew the final sliced result, but a
+    // rotated/skewed object matrix itself uses normal scaling.
+    if object_matrix.b.abs() > f32::EPSILON || object_matrix.c.abs() > f32::EPSILON {
+        return None;
+    }
+    let object_matrix_inverse = object_matrix.inverse()?;
+
+    let bounds = this.bounds(BoundsMode::Engine);
+    if !bounds.is_valid()
+        || bounds.is_point()
+        || grid.x_min <= bounds.x_min
+        || grid.x_max >= bounds.x_max
+        || grid.y_min <= bounds.y_min
+        || grid.y_max >= bounds.y_max
+    {
+        return None;
+    }
+
+    Some(ScalingGridInfo {
+        object_matrix_inverse,
+        x: scaling_grid_axis(
+            object_matrix.a,
+            object_matrix.tx,
+            bounds.x_min,
+            grid.x_min,
+            grid.x_max,
+            bounds.x_max,
+        ),
+        y: scaling_grid_axis(
+            object_matrix.d,
+            object_matrix.ty,
+            bounds.y_min,
+            grid.y_min,
+            grid.y_max,
+            bounds.y_max,
+        ),
+    })
+}
+
+fn slice_axis_transform(
+    source_min: Twips,
+    source_max: Twips,
+    dest_min: Twips,
+    dest_max: Twips,
+) -> Option<(f32, Twips)> {
+    let source_width = source_max - source_min;
+    if source_width == Twips::ZERO {
+        return None;
+    }
+
+    let scale = (dest_max - dest_min).get() as f32 / source_width.get() as f32;
+    if !scale.is_finite() {
+        return None;
+    }
+
+    let translate = twips_from_f32(dest_min.get() as f32 - source_min.get() as f32 * scale);
+    Some((scale, translate))
+}
+
+fn scaling_grid_hit_test_points(
+    grid: &ScalingGridInfo,
+    object_to_global: Matrix,
+    point: Point<Twips>,
+) -> Vec<(Point<Twips>, Matrix)> {
+    let parent_to_global = object_to_global * grid.object_matrix_inverse;
+    let Some(global_to_parent) = parent_to_global.inverse() else {
+        return Vec::new();
+    };
+    let parent_point = global_to_parent * point;
+    let mut hit_points = Vec::new();
+
+    for y in 0..3 {
+        let Some((scale_y, translate_y)) = slice_axis_transform(
+            grid.y.source[y],
+            grid.y.source[y + 1],
+            grid.y.dest[y],
+            grid.y.dest[y + 1],
+        ) else {
+            continue;
+        };
+        for x in 0..3 {
+            let Some((scale_x, translate_x)) = slice_axis_transform(
+                grid.x.source[x],
+                grid.x.source[x + 1],
+                grid.x.dest[x],
+                grid.x.dest[x + 1],
+            ) else {
+                continue;
+            };
+            let piece_matrix = Matrix {
+                a: scale_x,
+                d: scale_y,
+                tx: translate_x,
+                ty: translate_y,
+                ..Default::default()
+            };
+            let Some(parent_to_piece) = piece_matrix.inverse() else {
+                continue;
+            };
+            let local_point = parent_to_piece * parent_point;
+            let source_rect = Rectangle {
+                x_min: grid.x.source[x],
+                x_max: grid.x.source[x + 1],
+                y_min: grid.y.source[y],
+                y_max: grid.y.source[y + 1],
+            };
+            if source_rect.contains(local_point) {
+                hit_points.push((
+                    object_to_global * local_point,
+                    parent_to_piece * global_to_parent,
+                ));
+            }
+        }
+    }
+
+    hit_points
+}
+
+fn snap_interior_grid_lines(lines: &mut [Twips; 4]) {
+    let increasing = lines[3] >= lines[0];
+    let (lo, hi) = if increasing {
+        (lines[0], lines[3])
+    } else {
+        (lines[3], lines[0])
+    };
+    for interior in &mut lines[1..=2] {
+        let snapped = Twips::from_pixels(interior.to_pixels().round());
+        *interior = snapped.clamp(lo, hi);
+    }
+    if increasing {
+        if lines[1] > lines[2] {
+            let mid =
+                Twips::from_pixels(((lines[1].to_pixels() + lines[2].to_pixels()) * 0.5).round())
+                    .clamp(lo, hi);
+            lines[1] = mid;
+            lines[2] = mid;
+        }
+    } else if lines[1] < lines[2] {
+        let mid = Twips::from_pixels(((lines[1].to_pixels() + lines[2].to_pixels()) * 0.5).round())
+            .clamp(lo, hi);
+        lines[1] = mid;
+        lines[2] = mid;
+    }
+}
+
+fn scaling_grid_slice_render_transforms(
+    grid: &ScalingGridInfo,
+    base_matrix: Matrix,
+) -> Vec<(Matrix, Matrix)> {
+    let parent_matrix = base_matrix * grid.object_matrix_inverse;
+    let axis_aligned_parent =
+        parent_matrix.b.abs() <= f32::EPSILON && parent_matrix.c.abs() <= f32::EPSILON;
+
+    let mut slices = Vec::with_capacity(9);
+
+    if axis_aligned_parent {
+        let mut screen_x = [
+            parent_matrix.tx + scale_twips(grid.x.dest[0], parent_matrix.a),
+            parent_matrix.tx + scale_twips(grid.x.dest[1], parent_matrix.a),
+            parent_matrix.tx + scale_twips(grid.x.dest[2], parent_matrix.a),
+            parent_matrix.tx + scale_twips(grid.x.dest[3], parent_matrix.a),
+        ];
+        let mut screen_y = [
+            parent_matrix.ty + scale_twips(grid.y.dest[0], parent_matrix.d),
+            parent_matrix.ty + scale_twips(grid.y.dest[1], parent_matrix.d),
+            parent_matrix.ty + scale_twips(grid.y.dest[2], parent_matrix.d),
+            parent_matrix.ty + scale_twips(grid.y.dest[3], parent_matrix.d),
+        ];
+        snap_interior_grid_lines(&mut screen_x);
+        snap_interior_grid_lines(&mut screen_y);
+
+        for y in 0..3 {
+            if screen_y[y] == screen_y[y + 1] {
+                continue;
+            }
+            let Some((scale_y, translate_y)) = slice_axis_transform(
+                grid.y.source[y],
+                grid.y.source[y + 1],
+                screen_y[y],
+                screen_y[y + 1],
+            ) else {
+                continue;
+            };
+            let mask_y0 = screen_y[y].min(screen_y[y + 1]);
+            let mask_y1 = screen_y[y].max(screen_y[y + 1]);
+
+            for x in 0..3 {
+                if screen_x[x] == screen_x[x + 1] {
+                    continue;
+                }
+                let Some((scale_x, translate_x)) = slice_axis_transform(
+                    grid.x.source[x],
+                    grid.x.source[x + 1],
+                    screen_x[x],
+                    screen_x[x + 1],
+                ) else {
+                    continue;
+                };
+                let mask_x0 = screen_x[x].min(screen_x[x + 1]);
+                let mask_x1 = screen_x[x].max(screen_x[x + 1]);
+
+                let world_piece_matrix = Matrix {
+                    a: scale_x,
+                    d: scale_y,
+                    tx: translate_x,
+                    ty: translate_y,
+                    ..Default::default()
+                };
+                let mask_matrix = Matrix::create_box(
+                    (mask_x1 - mask_x0).to_pixels() as f32,
+                    (mask_y1 - mask_y0).to_pixels() as f32,
+                    mask_x0,
+                    mask_y0,
+                );
+                slices.push((world_piece_matrix, mask_matrix));
+            }
+        }
+    } else {
+        for y in 0..3 {
+            if grid.y.dest[y] == grid.y.dest[y + 1] {
+                continue;
+            }
+            let Some((scale_y, translate_y)) = slice_axis_transform(
+                grid.y.source[y],
+                grid.y.source[y + 1],
+                grid.y.dest[y],
+                grid.y.dest[y + 1],
+            ) else {
+                continue;
+            };
+
+            for x in 0..3 {
+                if grid.x.dest[x] == grid.x.dest[x + 1] {
+                    continue;
+                }
+                let Some((scale_x, translate_x)) = slice_axis_transform(
+                    grid.x.source[x],
+                    grid.x.source[x + 1],
+                    grid.x.dest[x],
+                    grid.x.dest[x + 1],
+                ) else {
+                    continue;
+                };
+
+                let piece_matrix = Matrix {
+                    a: scale_x,
+                    d: scale_y,
+                    tx: translate_x,
+                    ty: translate_y,
+                    ..Default::default()
+                };
+                let dest_rect = Rectangle {
+                    x_min: grid.x.dest[x].min(grid.x.dest[x + 1]),
+                    x_max: grid.x.dest[x].max(grid.x.dest[x + 1]),
+                    y_min: grid.y.dest[y].min(grid.y.dest[y + 1]),
+                    y_max: grid.y.dest[y].max(grid.y.dest[y + 1]),
+                };
+                let world_piece_matrix = parent_matrix * piece_matrix;
+                let mask_matrix = parent_matrix * Matrix::create_box_from_rectangle(&dest_rect);
+                slices.push((world_piece_matrix, mask_matrix));
+            }
+        }
+    }
+
+    slices
+}
+
+fn render_self_with_scaling_grid<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    options: &RenderOptions,
+) {
+    let Some(grid) = scaling_grid_info(this, options) else {
+        this.render_self(context);
+        return;
+    };
+
+    let base_matrix = context.transform_stack.transform().matrix;
+    for (world_piece_matrix, mask_matrix) in
+        scaling_grid_slice_render_transforms(&grid, base_matrix)
+    {
+        context.transform_stack.push_matrix(world_piece_matrix);
+
+        context.commands.push_mask();
+        context.commands.draw_rect(Color::WHITE, mask_matrix);
+        context.commands.activate_mask();
+        this.render_self(context);
+        context.commands.deactivate_mask();
+        context.commands.draw_rect(Color::WHITE, mask_matrix);
+        context.commands.pop_mask();
+
+        context.transform_stack.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(value: i32) -> Twips {
+        Twips::from_pixels_i32(value)
+    }
+
+    #[test]
+    fn scaling_grid_axis_preserves_fixed_edges_with_positive_scale() {
+        let axis = scaling_grid_axis(2.0, px(10), px(0), px(20), px(60), px(100));
+
+        assert_eq!(axis.source, [px(0), px(20), px(60), px(100)]);
+        assert_eq!(axis.dest, [px(10), px(30), px(170), px(210)]);
+
+        let (center_scale, center_translate) =
+            slice_axis_transform(axis.source[1], axis.source[2], axis.dest[1], axis.dest[2])
+                .unwrap();
+        assert_eq!(center_scale, 3.5);
+        assert_eq!(center_translate, px(-40));
+    }
+
+    #[test]
+    fn scaling_grid_axis_preserves_fixed_edges_with_negative_scale() {
+        let axis = scaling_grid_axis(-2.0, px(210), px(0), px(20), px(60), px(100));
+
+        assert_eq!(axis.source, [px(0), px(20), px(60), px(100)]);
+        assert_eq!(axis.dest, [px(210), px(190), px(50), px(10)]);
+
+        let (center_scale, center_translate) =
+            slice_axis_transform(axis.source[1], axis.source[2], axis.dest[1], axis.dest[2])
+                .unwrap();
+        assert_eq!(center_scale, -3.5);
+        assert_eq!(center_translate, px(260));
+    }
+
+    #[test]
+    fn scaling_grid_hit_test_maps_stretched_center_to_source() {
+        let axis = scaling_grid_axis(2.0, px(0), px(0), px(20), px(60), px(100));
+        let grid = ScalingGridInfo {
+            object_matrix_inverse: Matrix::scale(0.5, 0.5),
+            x: axis,
+            y: axis,
+        };
+        let point = Point::new(px(125), px(125));
+        let hits = scaling_grid_hit_test_points(&grid, Matrix::scale(2.0, 2.0), point);
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, Point::new(px(100), px(100)));
+        assert_eq!(hits[0].1 * point, Point::new(px(50), px(50)));
+    }
+
+    #[test]
+    fn scaling_grid_masks_share_exact_pixel_aligned_interior_seams() {
+        // Matches FramePlayer.swf DefineSprite id=1065 (UI_FightSkillTip backMc)
+        // with fractional non-uniform scaling across 1x/1.5x/2K/4K viewports.
+        let object_matrix = Matrix {
+            a: 1.249939,
+            d: 0.68740845,
+            tx: Twips::new(100),
+            ty: Twips::new(0),
+            ..Default::default()
+        };
+        let grid = ScalingGridInfo {
+            object_matrix_inverse: object_matrix.inverse().unwrap(),
+            x: scaling_grid_axis(
+                object_matrix.a,
+                object_matrix.tx,
+                Twips::new(-516),
+                Twips::new(300),
+                Twips::new(1700),
+                Twips::new(1975),
+            ),
+            y: scaling_grid_axis(
+                object_matrix.d,
+                object_matrix.ty,
+                Twips::new(-3215),
+                Twips::new(-3000),
+                Twips::new(-400),
+                Twips::new(35),
+            ),
+        };
+
+        for viewport_scale in [1.0_f32, 1.3333, 1.6, 2.1333, 3.2] {
+            let parent_matrix = Matrix {
+                a: viewport_scale,
+                d: viewport_scale,
+                tx: Twips::new(4317),
+                ty: Twips::new(9813),
+                ..Default::default()
+            };
+            let base_matrix = parent_matrix * object_matrix;
+            let slices = scaling_grid_slice_render_transforms(&grid, base_matrix);
+            assert_eq!(slices.len(), 9);
+
+            // Adjacent rows must meet at bit-exact integer-pixel Y boundaries.
+            for col in 0..3 {
+                let (_, top_mask) = slices[col];
+                let (_, mid_mask) = slices[3 + col];
+                let (_, bot_mask) = slices[6 + col];
+
+                let top_bottom = top_mask.ty.to_pixels() as f32 + top_mask.d;
+                let mid_top = mid_mask.ty.to_pixels() as f32;
+                let mid_bottom = mid_mask.ty.to_pixels() as f32 + mid_mask.d;
+                let bot_top = bot_mask.ty.to_pixels() as f32;
+
+                assert_eq!(mid_mask.ty.get() % Twips::TWIPS_PER_PIXEL, 0);
+                assert_eq!(bot_mask.ty.get() % Twips::TWIPS_PER_PIXEL, 0);
+                assert!(
+                    (top_bottom - mid_top).abs() < 1e-4,
+                    "top/mid seam gap at scale {viewport_scale}: {top_bottom} vs {mid_top}"
+                );
+                assert!(
+                    (mid_bottom - bot_top).abs() < 1e-4,
+                    "mid/bot seam gap at scale {viewport_scale}: {mid_bottom} vs {bot_top}"
+                );
+            }
+
+            // Adjacent columns must meet at bit-exact integer-pixel X boundaries.
+            for row in 0..3 {
+                let (_, left_mask) = slices[row * 3];
+                let (_, center_mask) = slices[row * 3 + 1];
+                let (_, right_mask) = slices[row * 3 + 2];
+
+                let left_right = left_mask.tx.to_pixels() as f32 + left_mask.a;
+                let center_left = center_mask.tx.to_pixels() as f32;
+                let center_right = center_mask.tx.to_pixels() as f32 + center_mask.a;
+                let right_left = right_mask.tx.to_pixels() as f32;
+
+                assert_eq!(center_mask.tx.get() % Twips::TWIPS_PER_PIXEL, 0);
+                assert_eq!(right_mask.tx.get() % Twips::TWIPS_PER_PIXEL, 0);
+                assert!((left_right - center_left).abs() < 1e-4);
+                assert!((center_right - right_left).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_grid_axis_collapses_corners_proportionally_when_overshrunk() {
+        // Matches PetStoragePanel.swf sortOptionMc background (Sprite id=46, Shape id=45):
+        // 252.5x437 shape with grid x=[61.8..187.05] y=[50.3..152.5], scaled to 0.207 x 0.0449.
+        let axis_x = scaling_grid_axis(
+            0.20698547,
+            Twips::new(0),
+            Twips::new(5),
+            Twips::new(1236),
+            Twips::new(3741),
+            Twips::new(5055),
+        );
+        let axis_y = scaling_grid_axis(
+            0.04486084,
+            Twips::new(20),
+            Twips::new(0),
+            Twips::new(1006),
+            Twips::new(3050),
+            Twips::new(8740),
+        );
+
+        // Interior grid lines must collapse to a single seam strictly inside [dest[0], dest[3]].
+        assert_eq!(axis_x.dest[1], axis_x.dest[2]);
+        assert!(axis_x.dest[0] <= axis_x.dest[1] && axis_x.dest[2] <= axis_x.dest[3]);
+        assert_eq!(axis_y.dest[1], axis_y.dest[2]);
+        assert!(axis_y.dest[0] <= axis_y.dest[1] && axis_y.dest[2] <= axis_y.dest[3]);
+
+        // Leading/trailing split should preserve the 50.3 : 284.5 ratio (~15% / 85%),
+        // not shoot 264px upward or distort 50/50.
+        let y_span = (axis_y.dest[3] - axis_y.dest[0]).get();
+        let y_lead = (axis_y.dest[1] - axis_y.dest[0]).get();
+        assert_eq!(y_span, 392);
+        assert!(
+            (y_lead - 59).abs() <= 1,
+            "expected ~59 twips leading, got {y_lead}"
+        );
+
+        // Negative scale over-shrink must also remain monotonic and bounded.
+        let neg_y = scaling_grid_axis(
+            -0.04486084,
+            Twips::new(412),
+            Twips::new(0),
+            Twips::new(1006),
+            Twips::new(3050),
+            Twips::new(8740),
+        );
+        assert_eq!(neg_y.dest[1], neg_y.dest[2]);
+        assert!(neg_y.dest[0] >= neg_y.dest[1] && neg_y.dest[2] >= neg_y.dest[3]);
+
+        // Hit-testing above the dropdown must not match phantom overshot slices.
+        let object_matrix = Matrix {
+            a: 0.20698547,
+            d: 0.04486084,
+            tx: Twips::new(0),
+            ty: Twips::new(20),
+            ..Default::default()
+        };
+        let grid = ScalingGridInfo {
+            object_matrix_inverse: object_matrix.inverse().unwrap(),
+            x: axis_x,
+            y: axis_y,
+        };
+        let above_point = Point::new(px(25), px(-100));
+        assert!(scaling_grid_hit_test_points(&grid, object_matrix, above_point).is_empty());
+    }
+
+    #[test]
+    fn bucket_stamp_dim_matches_11_tier_ladder() {
+        assert_eq!(bucket_stamp_dim(1), 32);
+        assert_eq!(bucket_stamp_dim(32), 32);
+        assert_eq!(bucket_stamp_dim(33), 64);
+        assert_eq!(bucket_stamp_dim(121), 128);
+        assert_eq!(bucket_stamp_dim(128), 128);
+        assert_eq!(bucket_stamp_dim(129), 192);
+        assert_eq!(bucket_stamp_dim(769), 1024);
+        assert_eq!(bucket_stamp_dim(1537), 1792);
+        assert_eq!(bucket_stamp_dim(9000), 8190);
+        // SWF <= 9 respects 2880px limit by falling back to exact size.
+        assert_eq!(bucket_stamp_dimensions(2850, 100, 9), (2850, 100));
+        assert_eq!(bucket_stamp_dimensions(121, 83, 10), (128, 96));
+    }
+}
+
+#[cfg(feature = "demo120")]
+fn translation_origin(previous: Matrix, current: Matrix) -> Option<Matrix> {
+    let dx = current.tx.get().abs_diff(previous.tx.get());
+    let dy = current.ty.get().abs_diff(previous.ty.get());
+    (dx.max(dy) <= 96 * 20
+        && dx.max(dy) > 0
+        && (previous.a, previous.b, previous.c, previous.d)
+            == (current.a, current.b, current.c, current.d))
+        .then_some(previous)
+}
+
+#[cfg(all(test, feature = "demo120"))]
+#[test]
+fn demo_interpolates_translation_and_snaps_large_jumps() {
+    let start = Matrix::IDENTITY;
+    let end = Matrix {
+        tx: Twips::from_pixels(10.0),
+        ..start
+    };
+    let mut plan = crate::motion::MotionPlan::new(1);
+    let mut commands = CommandList::new();
+    commands.draw_rect(Color::BLACK, end);
+    let origin = translation_origin(start, end).unwrap();
+    plan.add(0..1, origin.tx - end.tx, origin.ty - end.ty);
+    let replay = plan.capture(Color::BLACK, commands).unwrap();
+    let ruffle_render::commands::Command::DrawRect { matrix, .. } = replay.sample(0.5).commands[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(matrix.tx, Twips::from_pixels(5.0));
+    let jump = Matrix {
+        tx: Twips::from_pixels(100.0),
+        ..start
+    };
+    assert_eq!(translation_origin(start, jump), None);
 }
 
 pub fn render_base<'gc>(
@@ -975,12 +1723,57 @@ pub fn render_base<'gc>(
         return;
     }
 
+    let blend_mode = this.blend_mode();
+    #[cfg(feature = "demo120")]
+    let mut group = None;
+    #[cfg(feature = "demo120")]
+    let mut suspended = None;
+    #[cfg(feature = "demo120")]
+    if let Some(plan) = context.motion_sample.as_deref() {
+        let base = this.base();
+        let current = base.matrix();
+        let previous = crate::motion::sample(&base.motion, plan.epoch, current);
+        // Nested translations are relative to the parent, already converted
+        // to device space. Keep sampling children while a camera moves.
+        let protected = !options.apply_transform || !options.apply_matrix
+            || matches!(this.get_render_mask(), RenderMask::Alpha(_)) || this.maskee().is_some()
+            || this.clip_depth() != 0 || context.commands.drawing_mask()
+            || this.scaling_grid().is_valid()
+            || this.as_avm1_button().is_some() || this.as_avm2_button().is_some()
+            // Stage and root have a default projection even for 2D movies.
+            || (!this.is_root() && base.perspective_projection().is_some()) || base.z() != 0.0;
+        // A fixed viewport masks its contents, not their motion. Keep the
+        // stencil at its authored position and allow children inside it to move.
+        if !protected
+            && this.masker().is_none()
+            && this.scroll_rect().is_none()
+            && let Some(origin) = translation_origin(previous, current)
+        {
+            let parent = context.transform_stack.transform().matrix;
+            let (before, after) = (parent * origin, parent * current);
+            if before
+                .tx
+                .get()
+                .abs_diff(after.tx.get())
+                .max(before.ty.get().abs_diff(after.ty.get()))
+                <= 96 * 20
+            {
+                group = Some((
+                    context.commands.commands.len(),
+                    before.tx - after.tx,
+                    before.ty - after.ty,
+                ));
+            }
+        }
+        if protected || blend_mode != ExtendedBlendMode::Normal {
+            suspended = context.motion_sample.take();
+        }
+    }
     if options.apply_transform {
         let transform = this.base().transform(options.apply_matrix);
         context.transform_stack.push(&transform);
     }
 
-    let blend_mode = this.blend_mode();
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
         Some(std::mem::take(&mut context.commands))
     } else {
@@ -999,6 +1792,10 @@ pub fn render_base<'gc>(
         let mut filters: Vec<Filter> = this.filters().to_owned();
         let swf_version = this.swf_version();
         filters.retain(|f| !f.impotent());
+
+        // For dirty filtered objects, check FilterStampCache before allocating a fresh GPU texture.
+        type DeferredFilteredRebuild = (u32, u32, u32, u32, Point<i32>, Vec<Filter>);
+        let mut deferred_filtered_rebuild: Option<DeferredFilteredRebuild> = None;
 
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
             let width = bounds.width().to_pixels().ceil().max(0.0);
@@ -1025,30 +1822,55 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
+                let actual_width = filter_rect.width().max(0) as u32;
+                let actual_height = filter_rect.height().max(0) as u32;
                 if cache.is_dirty(&base_transform.matrix, width, height) {
-                    cache.update(
-                        context.renderer,
-                        base_transform.matrix,
-                        width,
-                        height,
-                        filter_rect.width() as u32,
-                        filter_rect.height() as u32,
-                        draw_offset,
-                        swf_version,
-                    );
-                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
-                        bitmap,
-                        dirty: true,
-                        base_transform,
-                        bounds,
-                        draw_offset,
-                        filters,
-                    });
+                    if !filters.is_empty()
+                        && context.renderer.is_offscreen_supported()
+                        && actual_width > 0
+                        && actual_height > 0
+                    {
+                        deferred_filtered_rebuild = Some((
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            filters,
+                        ));
+                    } else {
+                        if actual_width > 0 && actual_height > 0 {
+                            *context.bitmap_cache_rebuilds_used =
+                                context.bitmap_cache_rebuilds_used.saturating_add(1);
+                        }
+                        cache.update(
+                            context.renderer,
+                            base_transform.matrix,
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            swf_version,
+                        );
+                        cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
+                            bitmap,
+                            actual_width: cache.actual_width,
+                            actual_height: cache.actual_height,
+                            dirty: true,
+                            base_transform: base_transform.clone(),
+                            bounds,
+                            draw_offset,
+                            filters,
+                        });
+                    }
                 } else {
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         bitmap,
+                        actual_width: cache.actual_width,
+                        actual_height: cache.actual_height,
                         dirty: false,
-                        base_transform,
+                        base_transform: base_transform.clone(),
                         bounds,
                         draw_offset,
                         filters,
@@ -1064,6 +1886,138 @@ pub fn render_base<'gc>(
                 }
                 cache.clear();
                 cache_info = None;
+            }
+        }
+
+        if let Some((width, height, actual_width, actual_height, draw_offset, filters)) =
+            deferred_filtered_rebuild
+        {
+            let offset_x =
+                bounds.x_min - base_transform.matrix.tx + Twips::from_pixels_i32(draw_offset.x);
+            let offset_y =
+                bounds.y_min - base_transform.matrix.ty + Twips::from_pixels_i32(draw_offset.y);
+
+            let mut transform_stack = TransformStack::new();
+            transform_stack.push(&Transform {
+                color_transform: Default::default(),
+                matrix: Matrix {
+                    tx: -offset_x,
+                    ty: -offset_y,
+                    ..base_transform.matrix
+                },
+                perspective_projection: base_transform.perspective_projection,
+                tz: Default::default(),
+            });
+            let mut offscreen_context = RenderContext {
+                #[cfg(feature = "demo120")]
+                motion_sample: None,
+                renderer: context.renderer,
+                commands: CommandList::new(),
+                cache_draws: context.cache_draws,
+                bitmap_cache_rebuilds_used: &mut *context.bitmap_cache_rebuilds_used,
+                bitmap_cache_filtered_rebuilds: &mut *context.bitmap_cache_filtered_rebuilds,
+                gc_context: context.gc_context,
+                library: context.library,
+                ui: context.ui,
+                transform_stack: &mut transform_stack,
+                is_offscreen: true,
+                use_bitmap_cache: true,
+                stage: context.stage,
+                player_runtime: context.player_runtime,
+            };
+            render_self_with_scaling_grid(this, &mut offscreen_context, &options);
+
+            let clear = this.opaque_background().unwrap_or_default();
+            let stamp_key_and_deps = build_filter_stamp_key(
+                actual_width,
+                actual_height,
+                clear,
+                &offscreen_context.commands,
+                &filters,
+            );
+            let stamp_lookup = stamp_key_and_deps.as_ref().map(|(key, _)| {
+                offscreen_context
+                    .library
+                    .filter_stamp_cache_mut()
+                    .lookup(*key)
+            });
+
+            match stamp_lookup {
+                Some(StampLookup::Hit(cached_bitmap)) => {
+                    if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+                        cache.adopt_shared_bitmap(
+                            base_transform.matrix,
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            cached_bitmap.clone(),
+                        );
+                    }
+                    cache_info = Some(DrawCacheInfo {
+                        bitmap: cached_bitmap,
+                        actual_width,
+                        actual_height,
+                        dirty: false,
+                        base_transform,
+                        bounds,
+                        draw_offset,
+                        filters: Vec::new(),
+                    });
+                }
+                other => {
+                    *offscreen_context.bitmap_cache_rebuilds_used = offscreen_context
+                        .bitmap_cache_rebuilds_used
+                        .saturating_add(1);
+                    *offscreen_context.bitmap_cache_filtered_rebuilds = offscreen_context
+                        .bitmap_cache_filtered_rebuilds
+                        .saturating_add(1);
+                    let allocated = if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+                        cache.update(
+                            offscreen_context.renderer,
+                            base_transform.matrix,
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            swf_version,
+                        );
+                        cache.bitmap()
+                    } else {
+                        None
+                    };
+                    if let Some(bitmap) = allocated {
+                        if matches!(other, Some(StampLookup::Promote))
+                            && let Some((key, deps)) = stamp_key_and_deps
+                        {
+                            offscreen_context.library.filter_stamp_cache_mut().insert(
+                                key,
+                                bitmap.clone(),
+                                deps,
+                            );
+                        }
+                        offscreen_context.cache_draws.push(BitmapCacheEntry {
+                            handle: bitmap.handle.clone(),
+                            size: (actual_width, actual_height),
+                            commands: offscreen_context.commands,
+                            clear,
+                            filters,
+                        });
+                        cache_info = Some(DrawCacheInfo {
+                            bitmap,
+                            actual_width,
+                            actual_height,
+                            // Already queued into cache_draws above
+                            dirty: false,
+                            base_transform,
+                            bounds,
+                            draw_offset,
+                            filters: Vec::new(),
+                        });
+                    }
+                }
             }
         }
         cache_info
@@ -1094,9 +2048,13 @@ pub fn render_base<'gc>(
                 tz: Default::default(),
             });
             let mut offscreen_context = RenderContext {
+                #[cfg(feature = "demo120")]
+                motion_sample: None,
                 renderer: context.renderer,
                 commands: CommandList::new(),
                 cache_draws: context.cache_draws,
+                bitmap_cache_rebuilds_used: &mut *context.bitmap_cache_rebuilds_used,
+                bitmap_cache_filtered_rebuilds: &mut *context.bitmap_cache_filtered_rebuilds,
                 gc_context: context.gc_context,
                 library: context.library,
                 ui: context.ui,
@@ -1106,9 +2064,10 @@ pub fn render_base<'gc>(
                 stage: context.stage,
                 player_runtime: context.player_runtime,
             };
-            this.render_self(&mut offscreen_context);
+            render_self_with_scaling_grid(this, &mut offscreen_context, &options);
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),
+                size: (cache_info.actual_width, cache_info.actual_height),
                 commands: offscreen_context.commands,
                 clear: this.opaque_background().unwrap_or_default(),
                 filters: cache_info.filters,
@@ -1120,7 +2079,14 @@ pub fn render_base<'gc>(
             this,
             context,
             |context| {
-                let region = cache_info.bitmap.full_region();
+                let logical_w = cache_info.actual_width.clamp(1, cache_info.bitmap.width);
+                let logical_h = cache_info.actual_height.clamp(1, cache_info.bitmap.height);
+                let region = PixelRegion::for_whole_size(logical_w, logical_h);
+                // Avoid bilinear bleed from unused padding pixels inside bucketed textures.
+                // Since BitmapCache blits 1:1 with PixelSnapping::Always, nearest sampling
+                // is pixel-identical inside the logical subregion.
+                let smoothing =
+                    logical_w == cache_info.bitmap.width && logical_h == cache_info.bitmap.height;
                 context.commands.render_bitmap(
                     cache_info.bitmap.handle,
                     Transform {
@@ -1133,7 +2099,7 @@ pub fn render_base<'gc>(
                         perspective_projection: cache_info.base_transform.perspective_projection,
                         tz: cache_info.base_transform.tz,
                     },
-                    true,
+                    smoothing,
                     PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
                     region,
                 )
@@ -1156,7 +2122,7 @@ pub fn render_base<'gc>(
         apply_standard_mask_and_scroll(
             this,
             context,
-            |context| this.render_self(context),
+            |context| render_self_with_scaling_grid(this, context, &options),
             &options,
         );
     }
@@ -1183,6 +2149,16 @@ pub fn render_base<'gc>(
 
     if options.apply_transform {
         context.transform_stack.pop();
+    }
+    #[cfg(feature = "demo120")]
+    if let Some(plan) = suspended {
+        context.motion_sample = Some(plan);
+    }
+    #[cfg(feature = "demo120")]
+    if let Some((start, dx, dy)) = group
+        && let Some(plan) = context.motion_sample.as_deref_mut()
+    {
+        plan.add(start..context.commands.commands.len(), dx, dy);
     }
 }
 
@@ -1257,6 +2233,35 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         context.commands.activate_mask();
     }
 
+    // A scrolling viewport has a fixed clip and a moving content range.
+    // Capture only the content, between activate_mask and deactivate_mask.
+    #[cfg(feature = "demo120")]
+    let scroll = if let Some(plan) = context.motion_sample.as_deref()
+        && let Some(rect) = this.scroll_rect()
+        && matches!(mask, RenderMask::None)
+    {
+        let base = this.base();
+        let mut data = base.cell.borrow_mut();
+        let current = Matrix::translate(-rect.x_min, -rect.y_min);
+        let previous = crate::motion::sample(
+            data.scroll_motion.get_or_insert_with(Default::default),
+            plan.epoch,
+            current,
+        );
+        translation_origin(previous, current).and_then(|origin| {
+            let matrix = context.transform_stack.transform().matrix;
+            let delta = matrix * Matrix::translate(origin.tx - current.tx, origin.ty - current.ty);
+            translation_origin(delta, matrix).map(|_| {
+                (
+                    context.commands.commands.len(),
+                    delta.tx - matrix.tx,
+                    delta.ty - matrix.ty,
+                )
+            })
+        })
+    } else {
+        None
+    };
     if let RenderMask::Alpha(m) = mask {
         let original_commands = std::mem::take(&mut context.commands);
 
@@ -1280,6 +2285,13 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
             .render_alpha_mask(maskee_commands, mask_commands);
     } else {
         draw(context);
+    }
+
+    #[cfg(feature = "demo120")]
+    if let Some((start, dx, dy)) = scroll
+        && let Some(plan) = context.motion_sample.as_deref_mut()
+    {
+        plan.add(start..context.commands.commands.len(), dx, dy);
     }
 
     if let Some(rect_mat) = scroll_rect_matrix {
@@ -1675,8 +2687,8 @@ pub trait TDisplayObject<'gc>:
     /// Set by the `_rotation`/`rotation` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
     #[no_dynamic]
-    fn set_rotation(self, radians: Degrees) {
-        if self.base().set_rotation(radians) {
+    fn set_rotation(self, degrees: Degrees) {
+        if self.base().set_rotation(degrees) {
             self.set_scale_rotation_cached();
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
@@ -2092,7 +3104,10 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn set_scaling_grid(self, rect: Rectangle<Twips>) {
-        self.base().scaling_grid.set(rect);
+        if self.base().scaling_grid.get() != rect {
+            self.base().scaling_grid.set(rect);
+            self.invalidate_cached_bitmap();
+        }
     }
 
     #[no_dynamic]
@@ -2274,6 +3289,24 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn set_bitmap_cached_preference(self, value: bool) {
         self.base().set_bitmap_cached_preference(value)
+    }
+
+    /// Releases cached GPU bitmap textures for this display object and its descendants while
+    /// preserving the `cacheAsBitmap` state so they can be regenerated if rendered again.
+    #[no_dynamic]
+    fn clear_cached_bitmaps_recursive(self) {
+        if let Some(cache) = &mut *self.base().bitmap_cache_mut() {
+            cache.clear();
+        }
+        if let Some(container) = self.as_container() {
+            for child in container.iter_render_list() {
+                child.clear_cached_bitmaps_recursive();
+            }
+        } else if let Some(button) = self.as_avm2_button() {
+            for state in button.all_state_children(false) {
+                state.clear_cached_bitmaps_recursive();
+            }
+        }
     }
 
     /// Whether this display object has a scroll rectangle applied.
@@ -2504,8 +3537,14 @@ pub trait TDisplayObject<'gc>:
     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
         let this = self.base();
         this.clear_invalidate_flag();
-        this.scroll_rect
-            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
+        let rect = this.has_scroll_rect().then(|| this.next_scroll_rect.get());
+        #[cfg(feature = "demo120")]
+        if this.scroll_rect.get().map(|r| (r.width(), r.height()))
+            != rect.map(|r| (r.width(), r.height()))
+        {
+            this.cell.borrow_mut().scroll_motion = None;
+        }
+        this.scroll_rect.set(rect);
     }
 
     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}

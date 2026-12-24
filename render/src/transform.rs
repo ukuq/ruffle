@@ -33,6 +33,12 @@ impl TransformStack {
         });
     }
 
+    pub fn push_matrix(&mut self, matrix: Matrix) {
+        let mut transform = self.transform();
+        transform.matrix = matrix;
+        self.0.push(transform);
+    }
+
     pub fn pop(&mut self) {
         assert!(self.0.len() > 1, "Transform stack underflow");
         self.0.pop();

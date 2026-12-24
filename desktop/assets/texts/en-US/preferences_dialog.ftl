@@ -9,6 +9,24 @@ graphics-power = Power Preference
 graphics-power-low = Low (e.g. iGPU)
 graphics-power-high = High (e.g. GPU)
 
+gpu-memory-hints = GPU Memory Policy
+gpu-memory-hints-performance = Performance
+gpu-memory-hints-memory = Low Memory Usage
+gpu-memory-hints-compact = Compact Blocks (4-16 MiB)
+gpu-memory-hints-performance-warning = On Vulkan, Performance falls back to Compact Blocks (4-16 MiB) to avoid low-VRAM OOM; DX12/Metal keep Performance.
+
+soft-filter-scale-auto = Auto (4K: 50% / 2K: 75%)
+
+max-msaa = Max Anti-Aliasing (MSAA)
+max-msaa-auto = Auto (2x at 2K/4K)
+max-msaa-off = 1x (Off)
+
+default-quality = Default Quality
+default-quality-movie = Movie Default
+
+default-framerate = Default Frame Rate
+default-framerate-movie = Movie Default
+
 language = Language
 
 audio-output-device = Audio Output Device

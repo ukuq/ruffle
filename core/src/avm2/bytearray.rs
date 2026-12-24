@@ -11,10 +11,12 @@ use std::cmp;
 use std::io::prelude::*;
 use std::io::{self, SeekFrom};
 
-#[derive(Clone, Collect, Debug, Copy, PartialEq, Eq)]
+#[derive(Clone, Collect, Debug, Copy, PartialEq, Eq, Avm2Enum)]
 #[collect(no_drop)]
 pub enum Endian {
+    #[avm2_variant("bigEndian")]
     Big,
+    #[avm2_variant("littleEndian")]
     Little,
 }
 
@@ -81,6 +83,10 @@ impl ByteArrayStorage {
 
     /// Create a new ByteArrayStorage using an already existing vector
     pub fn from_vec(context: &mut UpdateContext<'_>, bytes: Vec<u8>) -> ByteArrayStorage {
+        let debt_units = (bytes.capacity() as u64) / (16 * 1024);
+        if debt_units > 0 {
+            context.gc().metrics().adjust_debt(debt_units as f64);
+        }
         ByteArrayStorage {
             bytes,
             position: Cell::new(0),

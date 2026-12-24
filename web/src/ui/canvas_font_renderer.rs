@@ -3,6 +3,7 @@ use ruffle_core::font::FontAtlases;
 use ruffle_core::font::FontMetrics;
 use ruffle_core::font::FontRenderer;
 use ruffle_core::font::Glyph;
+use ruffle_core::font::is_zero_width_ignorable;
 use ruffle_core::swf::Twips;
 use ruffle_render::bitmap::Bitmap;
 use ruffle_render::bitmap::BitmapFormat;
@@ -73,15 +74,43 @@ impl CanvasFontRenderer {
     }
 
     fn to_font_str(italic: bool, bold: bool, size: f64, font_family: &str) -> String {
+        const EMOJI_FALLBACKS: &str =
+            "\"Apple Color Emoji\", \"Segoe UI Emoji\", \"Noto Color Emoji\"";
+
         let italic = if italic { "italic " } else { "" };
         let bold = if bold { "bold " } else { "" };
 
-        // Escape font family properly
-        let font_family = JSON::stringify(&JsValue::from_str(font_family))
-            .ok()
-            .and_then(|js_str| js_str.as_string())
-            .unwrap_or_else(|| format!("\"{font_family}\""));
+        let font_family = if Self::is_css_generic_family(font_family) {
+            format!("{font_family}, {EMOJI_FALLBACKS}")
+        } else {
+            // Escape font family properly, and let the browser choose a
+            // default sans-serif or color emoji font if unavailable.
+            let font_family = JSON::stringify(&JsValue::from_str(font_family))
+                .ok()
+                .and_then(|js_str| js_str.as_string())
+                .unwrap_or_else(|| format!("\"{font_family}\""));
+            format!("{font_family}, sans-serif, {EMOJI_FALLBACKS}")
+        };
         format!("{italic}{bold}{size}px {font_family}")
+    }
+
+    fn is_css_generic_family(font_family: &str) -> bool {
+        matches!(
+            font_family.to_ascii_lowercase().as_str(),
+            "serif"
+                | "sans-serif"
+                | "monospace"
+                | "cursive"
+                | "fantasy"
+                | "system-ui"
+                | "ui-serif"
+                | "ui-sans-serif"
+                | "ui-monospace"
+                | "ui-rounded"
+                | "math"
+                | "emoji"
+                | "fangsong"
+        )
     }
 
     fn apply_style(ctx: &OffscreenCanvasRenderingContext2d, font_str: &str) {
@@ -89,14 +118,78 @@ impl CanvasFontRenderer {
         ctx.set_font(font_str);
     }
 
+    fn has_non_white_pixels(pixels: &[u8]) -> bool {
+        pixels.as_chunks::<4>().0.iter().any(|pixel| {
+            let alpha = pixel[3];
+            alpha > 8 && (pixel[0] < 240 || pixel[1] < 240 || pixel[2] < 240)
+        })
+    }
+
+    fn has_native_color(white_pixels: &[u8], black_pixels: &[u8]) -> bool {
+        let mut visible_pixels = 0;
+        let mut changed_pixels = 0;
+
+        for (white, black) in white_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(black_pixels.as_chunks::<4>().0.iter())
+        {
+            if white[3].max(black[3]) <= 8 {
+                continue;
+            }
+
+            visible_pixels += 1;
+
+            let delta = i16::from(white[0]).abs_diff(i16::from(black[0]))
+                + i16::from(white[1]).abs_diff(i16::from(black[1]))
+                + i16::from(white[2]).abs_diff(i16::from(black[2]));
+
+            if delta > 96 {
+                changed_pixels += 1;
+            }
+        }
+
+        visible_pixels > 0 && changed_pixels * 4 < visible_pixels
+    }
+
+    fn premultiply_rgba(pixels: &mut [u8]) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            if alpha == 255 {
+                continue;
+            }
+            pixel[0] = ((u16::from(pixel[0]) * alpha + 127) / 255) as u8;
+            pixel[1] = ((u16::from(pixel[1]) * alpha + 127) / 255) as u8;
+            pixel[2] = ((u16::from(pixel[2]) * alpha + 127) / 255) as u8;
+        }
+    }
+
+    fn sharpen_mono_glyph(pixels: &mut [u8]) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3];
+            if alpha == 0 {
+                continue;
+            }
+
+            let boost = (u16::from(alpha) * u16::from(255 - alpha)) / (255 * 2);
+            pixel[0] = 255;
+            pixel[1] = 255;
+            pixel[2] = 255;
+            pixel[3] = alpha.saturating_add(boost as u8);
+        }
+    }
+
     fn calculate_width(&self, text: &str) -> Result<f64, JsValue> {
         Ok(self.ctx.measure_text(text)?.width())
     }
 
     fn ensure_canvas_large_enough(&self, width: u32, height: u32) {
-        if self.canvas.width() < width || self.canvas.height() < height {
-            self.canvas.set_width(width);
-            self.canvas.set_height(height);
+        let target_width = self.canvas.width().max(width);
+        let target_height = self.canvas.height().max(height);
+        if self.canvas.width() < target_width || self.canvas.height() < target_height {
+            self.canvas.set_width(target_width);
+            self.canvas.set_height(target_height);
 
             // After changing canvas size, we need to reapply the style.
             // Somehow, when canvas size is too small for the text, the
@@ -105,9 +198,21 @@ impl CanvasFontRenderer {
         }
     }
 
-    fn render_glyph_internal(&self, character: char) -> Result<Glyph, JsValue> {
-        let text = &character.to_string();
-        let metrics = self.ctx.measure_text(text)?;
+    fn render_glyph_internal(
+        &self,
+        character: char,
+        variation: Option<char>,
+    ) -> Result<Glyph, JsValue> {
+        if is_zero_width_ignorable(character) {
+            return Ok(Glyph::empty(character));
+        }
+
+        let mut text = String::with_capacity(8);
+        text.push(character);
+        if let Some(variation) = variation {
+            text.push(variation);
+        }
+        let metrics = self.ctx.measure_text(&text)?;
 
         let bitmap_width = metrics.actual_bounding_box_left() + metrics.actual_bounding_box_right();
         let bitmap_width = bitmap_width.ceil() as i32;
@@ -132,18 +237,53 @@ impl CanvasFontRenderer {
             self.canvas.width() as f64,
             self.canvas.height() as f64,
         );
-        self.ctx.fill_text(text, -bitmap_tx, -bitmap_ty)?;
+        self.ctx.fill_text(&text, -bitmap_tx, -bitmap_ty)?;
 
         let image_data = self.ctx.get_image_data(0, 0, bitmap_width, bitmap_height)?;
         let width = image_data.width();
         let height = image_data.height();
-        let pixels = image_data.data().0;
+        let mut pixels = image_data.data().0;
+
+        let has_native_color = if Self::has_non_white_pixels(&pixels) {
+            self.ctx.set_fill_style_str("black");
+            self.ctx.clear_rect(
+                0.0,
+                0.0,
+                self.canvas.width() as f64,
+                self.canvas.height() as f64,
+            );
+            let black_pixels = (|| -> Result<Vec<u8>, JsValue> {
+                self.ctx.fill_text(&text, -bitmap_tx, -bitmap_ty)?;
+                Ok(self
+                    .ctx
+                    .get_image_data(0, 0, bitmap_width, bitmap_height)?
+                    .data()
+                    .0)
+            })();
+            self.ctx.set_fill_style_str("white");
+            let black_pixels = black_pixels?;
+
+            Self::has_native_color(&pixels, &black_pixels)
+        } else {
+            false
+        };
+
+        if has_native_color {
+            Self::premultiply_rgba(&mut pixels);
+        } else {
+            Self::sharpen_mono_glyph(&mut pixels);
+        }
 
         let bitmap = Bitmap::new(width, height, BitmapFormat::Rgba, pixels);
         let bitmap_tx = Twips::from_pixels(bitmap_tx);
         let bitmap_ty = Twips::from_pixels(self.ascent + bitmap_ty);
         let atlas_glyph = self.atlases.rgba().new_glyph(bitmap, bitmap_tx, bitmap_ty);
-        Ok(Glyph::from_atlas(character, atlas_glyph, advance))
+        Ok(Glyph::from_atlas_with_native_color(
+            character,
+            atlas_glyph,
+            advance,
+            has_native_color,
+        ))
     }
 
     fn calculate_kerning_internal(&self, left: char, right: char) -> Result<Twips, JsValue> {
@@ -175,7 +315,15 @@ impl FontRenderer for CanvasFontRenderer {
     }
 
     fn render_glyph(&self, character: char) -> Option<Glyph> {
-        self.render_glyph_internal(character)
+        self.render_glyph_with_variation(character, None)
+    }
+
+    fn render_glyph_with_variation(
+        &self,
+        character: char,
+        variation: Option<char>,
+    ) -> Option<Glyph> {
+        self.render_glyph_internal(character, variation)
             .map_err(|err| tracing::error!("Failed to render a glyph: {err:?}"))
             .ok()
     }

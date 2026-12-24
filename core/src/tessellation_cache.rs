@@ -88,6 +88,16 @@ impl TessellationCache {
         self.len
     }
 
+    /// Clears all cached tessellated shape handles and returns the count evicted.
+    pub(crate) fn clear(&mut self) -> usize {
+        let evicted = self.len;
+        for slot in &mut self.entries[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
+        evicted
+    }
+
     /// Moves the entry at the given index to the most recently used position and returns its shape handle.
     fn touch_entry(&mut self, index: usize) -> ShapeHandle {
         if index == self.len - 1 {

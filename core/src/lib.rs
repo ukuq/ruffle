@@ -7,6 +7,8 @@
 
 #[macro_use]
 mod display_object;
+#[cfg(feature = "demo120")]
+mod motion;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
 
 #[macro_use]
@@ -18,12 +20,14 @@ mod avm2;
 mod avm_rng;
 mod binary_data;
 pub mod bitmap;
+pub mod cache_policy;
 mod character;
 pub mod context;
 pub mod context_menu;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
+pub mod filter_stamp_cache;
 pub mod focus_tracker;
 pub mod font;
 mod frame_lifecycle;
@@ -34,6 +38,7 @@ mod library;
 pub mod limits;
 pub mod loader;
 mod local_connection;
+mod math_tables;
 mod net_connection;
 mod orphan_manager;
 pub mod pixel_bender;
@@ -62,7 +67,9 @@ pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
-pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
+pub use player::{
+    EmulatedPlatform, Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode,
+};
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;

@@ -109,9 +109,8 @@ impl<P: AsRef<Path>> FilesystemHelper<P> {
                 Ok(url)
             }
 
-            return path_to_url_non_unix(&bundle_path).map_err(|_| {
-                FilesystemHelperError::PathNotRepresentableAsUrl(real_path.to_owned())
-            });
+            path_to_url_non_unix(&bundle_path)
+                .map_err(|_| FilesystemHelperError::PathNotRepresentableAsUrl(real_path.to_owned()))
         }
     }
 
@@ -165,7 +164,7 @@ mod tests {
 
     #[cfg(windows)]
     fn new_pathbuf(string_path: &str) -> PathBuf {
-        PathBuf::from(format!("d:{}", string_path))
+        PathBuf::from(format!("d:{string_path}"))
     }
 
     fn tempdir() -> tempfile::TempDir {

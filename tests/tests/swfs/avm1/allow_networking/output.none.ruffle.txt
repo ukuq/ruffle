@@ -83,7 +83,7 @@ TEST: SharedObject.getRemote
 return: undefined
 END
 TEST: XML.send
-return: undefined
+return: true
 END
 TEST: XML.sendAndLoad
 return: undefined
@@ -106,9 +106,6 @@ Navigator::fetch:
   URL: http://example4.com
   Method: GET
 Navigator::fetch:
-  URL: http://example5.com
-  Method: GET
-Navigator::fetch:
   URL: http://example.com/global-movie.swf
   Method: GET
 Navigator::fetch:
@@ -125,9 +122,6 @@ Navigator::fetch:
   Method: GET
 Navigator::fetch:
   URL: http://example.com/method-vars.txt
-  Method: GET
-Navigator::fetch:
-  URL: http://example.com/video.flv
   Method: GET
 Navigator::fetch:
   URL: http://example.com/xml-load

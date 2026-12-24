@@ -240,10 +240,7 @@ impl<'gc> LoadManager<'gc> {
     /// Movie loaders are removed automatically after the loader status is set
     /// accordingly.
     pub fn add_loader(&mut self, loader: MovieLoader<'gc>) -> LoaderHandle {
-        let handle = self.0.insert(loader);
-        let loader = self.get_loader_mut(handle).unwrap();
-        loader.self_handle = Some(handle);
-        handle
+        self.0.insert(loader)
     }
 
     /// Remove a completed loader.
@@ -326,15 +323,15 @@ impl<'gc> LoadManager<'gc> {
         }
 
         let loader = MovieLoader {
-            self_handle: None,
             target_clip,
             vm_data,
             loader_status: LoaderStatus::Pending,
             movie: None,
         };
+
         let handle = self.add_loader(loader);
-        let loader = self.get_loader_mut(handle).unwrap();
-        loader.movie_loader(player, request, loader_url)
+
+        MovieLoader::movie_loader(handle, player, request, loader_url)
     }
 
     pub fn load_asset_movie(
@@ -418,7 +415,6 @@ impl<'gc> LoadManager<'gc> {
         vm_data: MovieLoaderVMData<'gc>,
     ) -> Result<(), Error> {
         let loader = MovieLoader {
-            self_handle: None,
             target_clip,
             vm_data,
             loader_status: LoaderStatus::Pending,
@@ -581,10 +577,6 @@ impl MovieLoaderVMData<'_> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct MovieLoader<'gc> {
-    /// The handle to refer to this loader instance.
-    #[collect(require_static)]
-    self_handle: Option<LoaderHandle>,
-
     /// The target movie clip to load the movie into.
     target_clip: DisplayObject<'gc>,
 
@@ -620,8 +612,7 @@ impl<'gc> MovieLoader<'gc> {
 
     /// Process tags on a loaded movie.
     ///
-    /// Is only callable on Movie loaders, panics otherwise. Will
-    /// do nothing unless the movie is ready to be preloaded. Movies which
+    /// Does nothing unless the movie is ready to be preloaded. Movies which
     /// complete their preload will fire all events and be removed from the
     /// load manager queue.
     ///
@@ -693,17 +684,12 @@ impl<'gc> MovieLoader<'gc> {
     ///
     /// The given future should be passed immediately to an executor; it will
     /// take responsibility for running the loader to completion.
-    ///
-    /// If the loader is not a movie then the returned future will yield an
-    /// error immediately once spawned.
     fn movie_loader(
-        &mut self,
+        handle: LoaderHandle,
         player: Arc<Mutex<Player>>,
         request: Request,
         loader_url: Option<String>,
     ) -> OwnedFuture<(), Error> {
-        let handle = self.self_handle.expect("Loader not self-introduced");
-
         Box::pin(async move {
             let request_url = request.url().to_string();
             let resolved_url = player.lock().unwrap().navigator().resolve_url(&request_url);
@@ -725,8 +711,7 @@ impl<'gc> MovieLoader<'gc> {
                 replacing_root_movie = uc
                     .stage
                     .root_clip()
-                    .map(|root| DisplayObject::ptr_eq(clip, root))
-                    .unwrap_or(false);
+                    .is_some_and(|root| DisplayObject::ptr_eq(clip, root));
 
                 if let Some(mc) = clip.as_movie_clip() {
                     if !mc.movie().is_action_script_3() {
@@ -1227,6 +1212,13 @@ pub fn load_data_into_url_loader<'gc>(
     target: Avm2ScriptObject<'gc>,
     request: Request,
 ) -> OwnedFuture<(), Error> {
+    use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
+
+    let load_id = target
+        .get_slot(url_loader_slots::_LOAD_ID)
+        .as_u32()
+        .wrapping_add(1);
+    target.set_slot_no_coerce(url_loader_slots::_LOAD_ID, load_id.into(), uc.gc());
     let player = uc.player_handle();
     let target = Avm2ScriptObjectHandle::stash(uc, target);
 
@@ -1239,6 +1231,12 @@ pub fn load_data_into_url_loader<'gc>(
 
         player.lock().unwrap().update(|uc| {
             let target = Avm2Object::from(target.fetch(uc));
+            // A listener can synchronously close or reuse the same URLLoader
+            // during any event. Never deliver the old response to its new user.
+            let cancelled = || target.get_slot(url_loader_slots::_LOAD_ID).as_u32() != load_id;
+            if cancelled() {
+                return Ok(());
+            }
 
             let mut activation = Avm2Activation::from_nothing(uc);
 
@@ -1247,8 +1245,6 @@ pub fn load_data_into_url_loader<'gc>(
                 activation: &mut Avm2Activation<'a, 'gc>,
                 target: Avm2Object<'gc>,
             ) {
-                use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
-
                 let body_len = Avm2Value::from_usize_lossy(body.len());
 
                 // TODO - update these as the download progresses
@@ -1312,6 +1308,9 @@ pub fn load_data_into_url_loader<'gc>(
                     // the Flash behavior w.r.t when an event is fired vs not fired.
                     let open_evt = Avm2EventObject::bare_default_event(activation.context, "open");
                     Avm2::dispatch_event(activation.context, open_evt, target);
+                    if cancelled() {
+                        return Ok(());
+                    }
                     set_data(body, &mut activation, target);
 
                     // FIXME - we should fire "progress" events as we receive data, not
@@ -1324,11 +1323,17 @@ pub fn load_data_into_url_loader<'gc>(
                     );
 
                     Avm2::dispatch_event(activation.context, progress_evt, target);
+                    if cancelled() {
+                        return Ok(());
+                    }
 
                     let http_status_evt =
                         Avm2EventObject::http_status_event(&mut activation, status, redirected);
 
                     Avm2::dispatch_event(activation.context, http_status_evt, target);
+                    if cancelled() {
+                        return Ok(());
+                    }
 
                     let complete_evt =
                         Avm2EventObject::bare_default_event(activation.context, "complete");
@@ -1359,6 +1364,9 @@ pub fn load_data_into_url_loader<'gc>(
                     );
 
                     Avm2::dispatch_event(activation.context, http_status_evt, target);
+                    if cancelled() {
+                        return Ok(());
+                    }
 
                     // FIXME - Match the exact error message generated by Flash
                     let io_error_evt = Avm2EventObject::io_error_event(

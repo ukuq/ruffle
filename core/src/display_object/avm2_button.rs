@@ -297,7 +297,7 @@ impl<'gc> Avm2Button<'gc> {
     }
 
     /// Get all the display objects representing button states.
-    fn all_state_children(
+    pub(crate) fn all_state_children(
         &self,
         weird_order: bool,
     ) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {
@@ -337,7 +337,7 @@ impl<'gc> Avm2Button<'gc> {
         state: swf::ButtonState,
         child: Option<DisplayObject<'gc>>,
     ) {
-        let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
+        let child_was_on_stage = child.is_some_and(|c| c.is_on_stage(context));
         let old_state_child = self.get_state_child(state);
         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
 
@@ -361,6 +361,7 @@ impl<'gc> Avm2Button<'gc> {
         }
 
         if let Some(old_state_child) = old_state_child {
+            old_state_child.clear_cached_bitmaps_recursive();
             old_state_child.set_parent(context, None);
         }
 

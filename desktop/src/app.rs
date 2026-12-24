@@ -1,5 +1,9 @@
 use crate::custom_event::{OpenType, RuffleEvent};
+use crate::diagnostics::{ProcessDiagnosticsSampler, ProcessMetrics};
+use crate::extension::{ExtensionAppContext, SharedExtension};
+use crate::frame_deadline::FrameDeadline;
 use crate::gui::{GuiController, MENU_HEIGHT};
+use crate::performance::PerformanceTracker;
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
 use crate::util::{
@@ -8,14 +12,13 @@ use crate::util::{
 };
 use anyhow::Error;
 use gilrs::{Event, EventType, Gilrs};
-use ruffle_core::FloatDuration;
-use ruffle_core::PlayerEvent;
 use ruffle_core::events::{ImeEvent, ImeNotification, PlayerNotification};
 use ruffle_core::swf::HeaderExt;
+use ruffle_core::{FloatDuration, PlayerEvent};
 use ruffle_frontend_utils::content::ContentDescriptor;
 use ruffle_render::backend::ViewportDimensions;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{ElementState, Ime, KeyEvent, Modifiers, StartCause, WindowEvent};
@@ -25,6 +28,7 @@ use winit::window::{Fullscreen, Icon, WindowAttributes, WindowId};
 
 struct MainWindow {
     preferences: GlobalPreferences,
+    extension: SharedExtension,
     gui: GuiController,
     player: PlayerController,
     minimized: bool,
@@ -48,7 +52,30 @@ struct MainWindow {
     loaded: LoadingState,
     time: Instant,
     next_frame_time: Option<Instant>,
+    #[cfg(feature = "demo120")]
+    demo120: bool,
+    #[cfg(feature = "demo120")]
+    target_hz: f64,
+    #[cfg(feature = "demo120")]
+    rate_limit: Option<u32>,
+    #[cfg(feature = "demo120")]
+    logic_frames: u64,
+    #[cfg(feature = "demo120")]
+    extra_frames: u64,
+    #[cfg(feature = "demo120")]
+    presents: u64,
+    frame_deadline: FrameDeadline,
+    #[cfg(feature = "demo120")]
+    moving_frames: u64,
+    performance: PerformanceTracker,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
+    process_diagnostics: ProcessDiagnosticsSampler,
+    diagnostics_enabled: bool,
+    last_diagnostics_sample: Instant,
+    host_ticks: u64,
+    rendered_frames: u64,
+    movie_size: Option<LogicalSize<f64>>,
+    last_player_viewport: Option<ViewportDimensions>,
 }
 
 impl MainWindow {
@@ -58,7 +85,13 @@ impl MainWindow {
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
-                self.gui.render(self.player.get());
+                let gui_start = Instant::now();
+                let _presented = self.gui.render(self.player.get());
+                #[cfg(feature = "demo120")]
+                if _presented {
+                    self.presents += 1;
+                }
+                self.performance.record_gui(gui_start.elapsed());
             }
 
             // Important that we return here, or we'll get a feedback loop with egui
@@ -66,7 +99,17 @@ impl MainWindow {
             return;
         }
 
-        if self.gui.handle_event(&event) {
+        #[cfg(feature = "demo120")]
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Resized(_)
+        ) {
+            self.target_hz = Self::monitor_target(self.gui.window(), self.rate_limit);
+        }
+        let is_resize = matches!(event, WindowEvent::Resized(_));
+        if self.gui.handle_event(&event) && !is_resize {
             // Event consumed by GUI.
             return;
         }
@@ -82,14 +125,8 @@ impl MainWindow {
                 // on Wayland it always returns `None`.)
                 self.minimized = size.width == 0 && size.height == 0;
 
-                if let Some(mut player) = self.player.get() {
-                    let viewport_scale_factor = self.gui.window().scale_factor();
-                    player.set_viewport_dimensions(ViewportDimensions {
-                        width: size.width,
-                        height: size.height.saturating_sub(self.gui.height_offset() as u32),
-                        scale_factor: viewport_scale_factor,
-                    });
-                }
+                self.sync_player_viewport(size);
+                self.frame_deadline.force_immediate_redraw();
                 self.gui.window().request_redraw();
                 if matches!(self.loaded, LoadingState::WaitingForResize) {
                     self.loaded = LoadingState::Loaded;
@@ -99,6 +136,7 @@ impl MainWindow {
                 self.occluded = occluded;
                 if !occluded {
                     // Nothing repaints us on its own if the movie is paused.
+                    self.frame_deadline.force_immediate_redraw();
                     self.gui.window().request_redraw();
                 }
             }
@@ -124,6 +162,8 @@ impl MainWindow {
             }
             WindowEvent::DroppedFile(file) => {
                 if let Some(content_descriptor) = ContentDescriptor::new_local(&file, None) {
+                    self.movie_size = None;
+                    self.last_player_viewport = None;
                     self.gui.create_movie(
                         &mut self.player,
                         LaunchOptions::from(&self.preferences),
@@ -216,6 +256,30 @@ impl MainWindow {
                     return;
                 }
 
+                #[cfg(feature = "demo120")]
+                if matches!(event.logical_key, Key::Named(NamedKey::F8 | NamedKey::F9)) {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        if event.logical_key == Key::Named(NamedKey::F8) {
+                            self.demo120 = !self.demo120;
+                        } else {
+                            self.rate_limit = match self.rate_limit {
+                                None => Some(120),
+                                Some(120) => Some(90),
+                                Some(90) => Some(60),
+                                _ => None,
+                            };
+                            self.demo120 = true;
+                            self.target_hz =
+                                Self::monitor_target(self.gui.window(), self.rate_limit);
+                        }
+                        if let Some(mut player) = self.player.get() {
+                            player.reset_interpolation();
+                        }
+                        self.frame_deadline.force_immediate_redraw();
+                    }
+                    return;
+                }
+
                 // Handle escaping from fullscreen.
                 if let KeyEvent {
                     state: ElementState::Pressed,
@@ -269,15 +333,15 @@ impl MainWindow {
         } else {
             MENU_HEIGHT as f64
         };
+        let movie_width = swf_header.stage_size().width().to_pixels();
+        let movie_height = swf_header.stage_size().height().to_pixels();
+        self.movie_size = Some(LogicalSize::new(movie_width, movie_height));
 
         // To prevent issues like waiting on resize indefinitely (#11364) or desyncing the window state on Windows,
         // do not resize while window is maximized.
         let should_resize = !self.gui.window().is_maximized();
 
         let (viewport_size, state) = if should_resize {
-            let movie_width = swf_header.stage_size().width().to_pixels();
-            let movie_height = swf_header.stage_size().height().to_pixels();
-
             let window_size: Size = match (self.preferred_width, self.preferred_height) {
                 (None, None) => LogicalSize::new(movie_width, movie_height + height_offset).into(),
                 (Some(width), None) => {
@@ -349,13 +413,89 @@ impl MainWindow {
         });
         self.gui.window().set_visible(true);
 
-        let viewport_scale_factor = self.gui.window().scale_factor();
+        self.sync_player_viewport(viewport_size);
+    }
+
+    fn sync_player_viewport(&mut self, viewport_size: PhysicalSize<u32>) {
+        let window_scale_factor = self.gui.window().scale_factor();
+        // Render at the physical pixel resolution of the host window's movie
+        // area (e.g. native 2K/4K vector rasterization) while passing the
+        // matching effective `scale_factor` so `StageScaleMode::NoScale` movies
+        // keep their exact logical `stageWidth`/`stageHeight`.
+        let (width, height, effective_scale_factor) = if let Some(movie_size) = self.movie_size {
+            let draw_size = self.gui.movie_draw_physical_size(
+                viewport_size,
+                movie_size.width.round().max(1.0) as u32,
+                movie_size.height.round().max(1.0) as u32,
+            );
+            let max_dim = self
+                .gui
+                .descriptors()
+                .limits
+                .max_texture_dimension_2d
+                .min(4096) as f64;
+            let raw_scale = (f64::from(draw_size.width) / movie_size.width)
+                .min(f64::from(draw_size.height) / movie_size.height)
+                .max(1.0);
+            let max_scale = (max_dim / movie_size.width).min(max_dim / movie_size.height);
+            let effective_scale = raw_scale.min(max_scale).max(1.0);
+            (
+                (movie_size.width * effective_scale).round().max(1.0) as u32,
+                (movie_size.height * effective_scale).round().max(1.0) as u32,
+                effective_scale,
+            )
+        } else {
+            (
+                viewport_size.width.max(1),
+                viewport_size
+                    .height
+                    .saturating_sub(self.gui.height_offset() as u32)
+                    .max(1),
+                window_scale_factor,
+            )
+        };
+
+        let dimensions = ViewportDimensions {
+            width,
+            height,
+            scale_factor: effective_scale_factor,
+        };
+        self.gui
+            .set_movie_viewport_size(PhysicalSize::new(width, height));
+
+        let should_update = self.last_player_viewport.is_none_or(|previous| {
+            previous.width != dimensions.width
+                || previous.height != dimensions.height
+                || (previous.scale_factor - dimensions.scale_factor).abs() > 1e-4
+        });
+
+        if !should_update {
+            return;
+        }
+
         if let Some(mut player) = self.player.get() {
-            player.set_viewport_dimensions(ViewportDimensions {
-                width: viewport_size.width,
-                height: viewport_size.height - (height_offset * viewport_scale_factor) as u32,
-                scale_factor: viewport_scale_factor,
-            });
+            player.set_viewport_dimensions(dimensions);
+            self.last_player_viewport = Some(dimensions);
+        }
+    }
+
+    fn set_player_fullscreen(&mut self, is_fullscreen: bool) {
+        let updated = {
+            if let Some(mut player) = self.player.get()
+                && player.is_playing()
+            {
+                player.set_fullscreen(is_fullscreen);
+                true
+            } else {
+                false
+            }
+        };
+
+        if updated {
+            let viewport_size = self.gui.window().inner_size();
+            self.sync_player_viewport(viewport_size);
+            self.frame_deadline.force_immediate_redraw();
+            self.gui.window().request_redraw();
         }
     }
 
@@ -388,14 +528,24 @@ impl MainWindow {
             let dt = FloatDuration::from_std(new_time.duration_since(self.time));
             if dt.as_millis() > 0.0 {
                 self.time = new_time;
+                self.host_ticks = self.host_ticks.saturating_add(1);
                 self.next_frame_time = self.player.get().map(|mut player| {
+                    let tick_start = Instant::now();
+                    #[cfg(feature = "demo120")]
+                    let before = player.logical_frames();
                     player.tick(dt);
+                    #[cfg(feature = "demo120")]
+                    {
+                        self.logic_frames += player.logical_frames().wrapping_sub(before);
+                    }
+                    self.performance.record_tick(tick_start.elapsed());
                     new_time + player.time_til_next_frame()
                 });
             }
         }
 
         self.render_movie_if_needed();
+        self.update_diagnostics_if_due();
     }
 
     fn handle_player_event(&mut self, event: PlayerEvent) -> bool {
@@ -404,7 +554,12 @@ impl MainWindow {
         self.flush_mouse_move();
         let handled = self.player.handle_event(event);
 
-        // Handling an event may have made the movie need rendering (on demand).
+        // Interpolation uses the accumulator updated in about_to_wait. Don't
+        // submit an old sample just before the tick when input is frequent.
+        #[cfg(feature = "demo120")]
+        if self.demo120 {
+            return handled;
+        }
         self.render_movie_if_needed();
         handled
     }
@@ -416,23 +571,234 @@ impl MainWindow {
 
         let (x, y) = self.gui.window_to_movie_position(self.mouse_pos);
         self.player.handle_event(PlayerEvent::MouseMove { x, y });
+        #[cfg(feature = "demo120")]
+        if self.demo120 {
+            return;
+        }
         self.render_movie_if_needed();
     }
 
-    fn render_movie_if_needed(&self) {
+    #[cfg(feature = "demo120")]
+    fn interpolate(&self, player: &ruffle_core::Player) -> bool {
+        self.demo120 && player.is_playing() && self.target_hz > player.effective_frame_rate() + 0.5
+    }
+
+    fn wants_frame(&self, player: &ruffle_core::Player) -> bool {
+        #[cfg(feature = "demo120")]
+        if self.interpolate(player) && player.has_intermediate_frame() {
+            return true;
+        }
+        player.needs_render()
+    }
+
+    #[cfg(feature = "demo120")]
+    fn monitor_target(window: &winit::window::Window, limit: Option<u32>) -> f64 {
+        let hz = window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .filter(|&rate| rate >= 1_000)
+            .map_or(60.0, |rate| f64::from(rate) / 1_000.0);
+        // Choose an integer divisor of refresh to keep pacing even above 120 Hz.
+        limit.map_or_else(|| hz / (hz / 120.1).ceil(), |cap| hz.min(f64::from(cap)))
+    }
+
+    fn render_movie_if_needed(&mut self) {
         let mut player = self.player.get();
-        let player_needs_render = player.as_ref().is_some_and(|p| p.needs_render());
-        if player_needs_render
+        let wants_frame = player.as_ref().is_some_and(|p| self.wants_frame(p));
+        let gui_needs_render = self.gui.needs_render();
+        if !wants_frame && !gui_needs_render {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut should_request_redraw = gui_needs_render;
+
+        if wants_frame
+            && self.frame_deadline.should_redraw(now)
             && !self.minimized
             && !self.occluded
             && let Some(player) = player.as_deref_mut()
         {
-            player.render();
+            #[cfg(feature = "demo120")]
+            let interpolate = self.interpolate(player);
+            let render_start = Instant::now();
+            #[cfg(feature = "demo120")]
+            if interpolate {
+                if player.render_interpolated() {
+                    self.extra_frames += 1;
+                } else if player.has_intermediate_frame() {
+                    self.moving_frames += 1;
+                }
+                // The SWF cadence and display cadence need not divide evenly.
+                // Keep the same display phase when a new logic frame arrives.
+                self.frame_deadline.mark_interpolated(now, self.target_hz);
+            } else {
+                player.render();
+                self.frame_deadline
+                    .mark_rendered(now, player.effective_frame_rate().min(120.0));
+            }
+            #[cfg(not(feature = "demo120"))]
+            {
+                player.render();
+                self.frame_deadline
+                    .mark_rendered(now, player.effective_frame_rate().min(120.0));
+            }
+            self.performance.record_render(render_start.elapsed());
+            self.rendered_frames = self.rendered_frames.saturating_add(1);
+            should_request_redraw = true;
         }
-        if player_needs_render || self.gui.needs_render() {
+
+        if should_request_redraw {
             self.gui.window().request_redraw();
         }
     }
+
+    fn next_wake_time(&self) -> Option<Instant> {
+        let mut wake = self.next_frame_time;
+        if self.show_metrics_overlay() {
+            let sample_at = self.last_diagnostics_sample + Duration::from_secs(1);
+            wake = Some(wake.map_or(sample_at, |w| w.min(sample_at)));
+        }
+        if !self.minimized
+            && !self.occluded
+            && self.player.get().is_some_and(|p| self.wants_frame(&p))
+            && let Some(deadline) = self.frame_deadline.next_deadline()
+        {
+            wake = Some(wake.map_or(deadline, |w| w.min(deadline)));
+        }
+        wake
+    }
+
+    fn show_metrics_overlay(&self) -> bool {
+        !self.minimized
+            && !self.occluded
+            && self.player.get().is_some()
+            && self
+                .extension
+                .borrow()
+                .should_show_metrics_overlay(self.gui.currently_opened())
+    }
+
+    fn update_diagnostics_if_due(&mut self) {
+        let show_metrics = self.show_metrics_overlay();
+        if !show_metrics && self.gui.clear_metrics_overlay() {
+            self.gui.window().request_redraw();
+        }
+        if self.last_diagnostics_sample.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        if !show_metrics && !self.diagnostics_enabled {
+            return;
+        }
+        let now = Instant::now();
+        #[cfg(feature = "demo120")]
+        let elapsed = now
+            .duration_since(self.last_diagnostics_sample)
+            .as_secs_f64()
+            .max(0.001);
+        self.last_diagnostics_sample = now;
+
+        let metrics = self.process_diagnostics.sample();
+        let perf_snapshot = self.performance.snapshot_and_reset_window(now);
+        if show_metrics {
+            let overlay_text = self
+                .extension
+                .borrow()
+                .metrics_overlay_text(
+                    perf_snapshot.render_hz,
+                    metrics,
+                    self.gui.currently_opened(),
+                )
+                .unwrap_or_default();
+            self.gui.set_metrics_overlay_text(overlay_text);
+            #[cfg(feature = "demo120")]
+            {
+                let mode = if self.demo120 {
+                    let cap = self
+                        .rate_limit
+                        .map_or_else(|| "Auto".to_owned(), |hz| hz.to_string());
+                    format!("On   F9: {cap} ({:.1} Hz)", self.target_hz)
+                } else {
+                    "Original".to_owned()
+                };
+                self.gui.append_metrics_overlay_line(&format!(
+                    "Logic {:.1}   Extra {:.1}   Present {:.1}   F8: {mode}",
+                    self.logic_frames as f64 / elapsed,
+                    self.extra_frames as f64 / elapsed,
+                    self.presents as f64 / elapsed
+                ));
+            }
+            self.gui.window().request_redraw();
+        }
+        #[cfg(feature = "demo120")]
+        {
+            if self.diagnostics_enabled {
+                tracing::info!(target: "ruffle_desktop::diagnostics",
+                    "demo120 enabled={} target={:.1} logic={} extra={} rendered={} presented={} moving_draws={}",
+                    self.demo120, self.target_hz, self.logic_frames, self.extra_frames,
+                    perf_snapshot.render_calls, self.presents, self.moving_frames);
+            }
+            self.extra_frames = 0;
+            self.moving_frames = 0;
+            self.logic_frames = 0;
+            self.presents = 0;
+        }
+        if !self.diagnostics_enabled {
+            return;
+        }
+        let renderer_info = self.player.diagnostic_info().unwrap_or_default();
+        let extra_metrics = self.extension.borrow().extra_process_metrics();
+
+        match metrics {
+            Some(metrics) => tracing::info!(
+                target: "ruffle_desktop::diagnostics",
+                "perf {} {} host_ticks={} rendered_frames={} {}",
+                format_process_metrics(metrics, extra_metrics.as_deref()),
+                perf_snapshot,
+                self.host_ticks,
+                self.rendered_frames,
+                renderer_info,
+            ),
+            None => tracing::info!(
+                target: "ruffle_desktop::diagnostics",
+                "perf process_metrics=unavailable {} host_ticks={} rendered_frames={} {}",
+                perf_snapshot,
+                self.host_ticks,
+                self.rendered_frames,
+                renderer_info,
+            ),
+        }
+    }
+}
+
+fn format_process_metrics(metrics: ProcessMetrics, extra: Option<&str>) -> String {
+    let cpu = metrics
+        .cpu_percent
+        .map(|value| format!("{value:.1}"))
+        .unwrap_or_else(|| "n/a".to_string());
+
+    if let Some(extra) = extra.filter(|s| !s.is_empty()) {
+        format!(
+            "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} {} cpu_percent={}",
+            bytes_to_mb(metrics.working_set_bytes),
+            bytes_to_mb(metrics.peak_working_set_bytes),
+            bytes_to_mb(metrics.private_bytes),
+            extra,
+            cpu,
+        )
+    } else {
+        format!(
+            "rss_mb={:.1} peak_rss_mb={:.1} private_mb={:.1} cpu_percent={}",
+            bytes_to_mb(metrics.working_set_bytes),
+            bytes_to_mb(metrics.peak_working_set_bytes),
+            bytes_to_mb(metrics.private_bytes),
+            cpu,
+        )
+    }
+}
+
+fn bytes_to_mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
 }
 
 pub struct App {
@@ -442,6 +808,7 @@ pub struct App {
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
     preferences: GlobalPreferences,
     font_database: fontdb::Database,
+    extension: SharedExtension,
 }
 
 /// Enters the tokio runtime context.
@@ -453,7 +820,10 @@ macro_rules! enter_runtime {
 }
 
 impl App {
-    pub fn new(preferences: GlobalPreferences) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
+    pub fn new(
+        preferences: GlobalPreferences,
+        extension: SharedExtension,
+    ) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
         let event_loop = EventLoop::with_user_event().build()?;
 
         let mut font_database = fontdb::Database::default();
@@ -475,6 +845,7 @@ impl App {
                 event_loop_proxy,
                 font_database,
                 preferences,
+                extension,
             },
             event_loop,
         ))
@@ -487,9 +858,10 @@ impl ApplicationHandler<RuffleEvent> for App {
 
         if cause == StartCause::Init {
             let movie_url = self.preferences.cli.movie_url.clone();
-            let icon_bytes = include_bytes!("../assets/favicon-32.rgba");
-            let icon =
-                Icon::from_rgba(icon_bytes.to_vec(), 32, 32).expect("App icon should be correct");
+            let icon = self.extension.borrow().window_icon().unwrap_or_else(|| {
+                let icon_bytes = include_bytes!("../assets/favicon-32.rgba");
+                Icon::from_rgba(icon_bytes.to_vec(), 32, 32).expect("App icon should be correct")
+            });
 
             let no_gui = self.preferences.cli.no_gui;
             let min_window_size = if no_gui {
@@ -502,10 +874,12 @@ impl ApplicationHandler<RuffleEvent> for App {
             let preferred_height = self.preferences.cli.height;
             let start_fullscreen = self.preferences.cli.fullscreen;
 
+            let app_name = self.extension.borrow().branding().app_name;
+
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut window_attributes = WindowAttributes::default()
                 .with_visible(false)
-                .with_title("Ruffle")
+                .with_title(app_name)
                 .with_window_icon(Some(icon))
                 .with_min_inner_size(min_window_size);
 
@@ -539,6 +913,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 &font_database,
                 movie_url.clone(),
                 no_gui,
+                self.extension.clone(),
             )
             .expect("GUI controller should be created");
 
@@ -549,6 +924,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 font_database,
                 preferences.clone(),
                 gui.file_picker(),
+                self.extension.clone(),
             );
 
             if let Some(movie_url) = &movie_url {
@@ -572,8 +948,13 @@ impl ApplicationHandler<RuffleEvent> for App {
                 loaded = LoadingState::Loaded;
             }
 
+            let diagnostics_enabled = preferences.cli.diagnostics;
+            let now = Instant::now();
+
             self.main_window = Some(MainWindow {
+                diagnostics_enabled,
                 preferences,
+                extension: self.extension.clone(),
                 gui,
                 player,
                 min_window_size,
@@ -588,9 +969,31 @@ impl ApplicationHandler<RuffleEvent> for App {
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
                 mouse_move_pending: false,
                 modifiers: Modifiers::default(),
-                time: Instant::now(),
+                time: now,
                 next_frame_time: None,
+                #[cfg(feature = "demo120")]
+                demo120: true,
+                #[cfg(feature = "demo120")]
+                target_hz: MainWindow::monitor_target(&window, None),
+                #[cfg(feature = "demo120")]
+                rate_limit: None,
+                #[cfg(feature = "demo120")]
+                logic_frames: 0,
+                #[cfg(feature = "demo120")]
+                extra_frames: 0,
+                #[cfg(feature = "demo120")]
+                presents: 0,
+                frame_deadline: FrameDeadline::new(),
+                #[cfg(feature = "demo120")]
+                moving_frames: 0,
+                performance: PerformanceTracker::new(now),
                 event_loop_proxy,
+                process_diagnostics: ProcessDiagnosticsSampler::new(),
+                last_diagnostics_sample: now,
+                host_ticks: 0,
+                rendered_frames: 0,
+                movie_size: None,
+                last_player_viewport: None,
             });
         }
     }
@@ -636,6 +1039,8 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
 
             (Some(main_window), RuffleEvent::Open(desc, options)) => {
+                main_window.movie_size = None;
+                main_window.last_player_viewport = None;
                 main_window
                     .gui
                     .create_movie(&mut main_window.player, *options, desc);
@@ -646,7 +1051,10 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
 
             (Some(main_window), RuffleEvent::CloseFile) => {
-                main_window.gui.window().set_title("Ruffle"); // Reset title since file has been closed.
+                let app_name = self.extension.borrow().branding().app_name;
+                main_window.gui.window().set_title(app_name); // Reset title since file has been closed.
+                main_window.movie_size = None;
+                main_window.last_player_viewport = None;
                 main_window.gui.close_movie(&mut main_window.player);
             }
 
@@ -654,20 +1062,26 @@ impl ApplicationHandler<RuffleEvent> for App {
                 main_window.gui.export_bundle();
             }
 
+            (Some(main_window), RuffleEvent::Extension(payload)) => {
+                let mut ctx = ExtensionAppContext {
+                    event_loop,
+                    event_loop_proxy: &main_window.event_loop_proxy,
+                    preferences: &main_window.preferences,
+                    descriptors: main_window.gui.descriptors(),
+                    font_database: &self.font_database,
+                    file_picker: main_window.gui.file_picker(),
+                };
+                self.extension
+                    .borrow_mut()
+                    .handle_extension_event(payload, &mut ctx);
+            }
+
             (Some(main_window), RuffleEvent::EnterFullScreen) => {
-                if let Some(mut player) = main_window.player.get()
-                    && player.is_playing()
-                {
-                    player.set_fullscreen(true);
-                }
+                main_window.set_player_fullscreen(true);
             }
 
             (Some(main_window), RuffleEvent::ExitFullScreen) => {
-                if let Some(mut player) = main_window.player.get()
-                    && player.is_playing()
-                {
-                    player.set_fullscreen(false);
-                }
+                main_window.set_player_fullscreen(false);
             }
 
             (Some(main_window), RuffleEvent::PlayerNotification(notification)) => {
@@ -708,12 +1122,22 @@ impl ApplicationHandler<RuffleEvent> for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         enter_runtime!(self);
 
-        if let Some(main_window) = &mut self.main_window {
+        if self
+            .extension
+            .borrow_mut()
+            .handle_secondary_window_event(window_id, &event)
+        {
+            return;
+        }
+
+        if let Some(main_window) = &mut self.main_window
+            && main_window.gui.window().id() == window_id
+        {
             main_window.window_event(event_loop, event);
         }
     }
@@ -721,24 +1145,30 @@ impl ApplicationHandler<RuffleEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         enter_runtime!(self);
 
+        let mut next_wake = None;
         if let Some(main_window) = &mut self.main_window {
             main_window.about_to_wait(self.gilrs.as_mut());
+            next_wake = main_window.next_wake_time();
+        }
+        if let Some(ext_wake) = self.extension.borrow_mut().about_to_wait() {
+            next_wake = Some(next_wake.map_or(ext_wake, |wake| wake.min(ext_wake)));
+        }
 
-            // The event loop is finished; let's find out how long we need to wait for.
-            // We don't need to worry about earlier update requests, as it's the
-            // only place where we're setting control flow, and events cancel wait.
-            // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
-            // timestamp in the past! Take that into consideration when changing this code.
-            if let Some(next_frame_time) = main_window.next_frame_time {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_time));
-            }
+        // The event loop is finished; let's find out how long we need to wait for.
+        // We don't need to worry about earlier update requests, as it's the
+        // only place where we're setting control flow, and events cancel wait.
+        // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
+        // timestamp in the past! Take that into consideration when changing this code.
+        if let Some(next_wake) = next_wake {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // `MainWindow` needs a tokio context to properly drop.
+        // `MainWindow` and extension secondary windows need a tokio context to properly drop.
         {
             enter_runtime!(self);
+            self.extension.borrow_mut().on_exit();
             let _ = self.main_window.take();
         }
 

@@ -1,5 +1,6 @@
 use crate::avm1::amf::{
-    Amf0ReferenceCache, SerializationContext, deserialize_lso_value, recursive_serialize,
+    Amf0ReferenceCache, DeserializationContext, deserialize_value,
+    serialize_shared_object_properties,
 };
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Activation, Attribute, Error, NativeObject, Object, Value};
@@ -112,16 +113,19 @@ fn deserialize_lso<'gc>(
 
     // The flattened LSO body omits SharedObject.data itself, but Flash Player
     // still reserves reference-table slot 0 for that implicit root object.
-    reference_cache.insert(obj.into());
+    reference_cache.insert(obj.into(), DeserializationContext::SharedObject);
 
+    let mut deferred_dates = Vec::new();
     for child in &lso.body {
         obj.define_value(
             activation.gc(),
             AvmString::new_utf8(activation.gc(), &child.name),
-            deserialize_lso_value(
+            deserialize_value(
                 activation,
                 child.value(),
                 &mut reference_cache,
+                DeserializationContext::SharedObject,
+                &mut deferred_dates,
                 date_constructor,
             ),
             Attribute::empty(),
@@ -147,7 +151,11 @@ fn amf0_value_contains_date(value: &AmfValue) -> bool {
     }
 }
 
-fn new_lso<'gc>(activation: &mut Activation<'_, 'gc>, name: &str, data: Object<'gc>) -> Lso {
+fn new_lso<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    name: &str,
+    data: Object<'gc>,
+) -> (Lso, Option<Error<'gc>>) {
     let mut w = Amf0Writer::default();
 
     // SharedObject.data is the first value in Flash Player's AMF0 reference
@@ -156,14 +164,16 @@ fn new_lso<'gc>(activation: &mut Activation<'_, 'gc>, name: &str, data: Object<'
     let root_reference = w.make_reference();
     w.cache_add(CacheKey::from_ptr(data.as_ptr()), root_reference);
 
-    recursive_serialize(activation, data, &mut w, SerializationContext::SharedObject);
-    w.commit_lso(
+    let deferred_error = serialize_shared_object_properties(activation, data, &mut w);
+    let lso = w.commit_lso(
         &name
             .split('/')
             .next_back()
             .map(|e| e.to_string())
             .unwrap_or_else(|| "<unknown>".to_string()),
-    )
+    );
+
+    (lso, deferred_error)
 }
 
 fn get_local<'gc>(
@@ -299,15 +309,17 @@ pub(crate) fn flush<'gc>(
     let data = this
         .get(istr!("data"), activation)?
         .coerce_to_object_or_bare(activation)?;
-    let mut lso = new_lso(activation, &name, data);
+    let (mut lso, deferred_error) = new_lso(activation, &name, data);
     flash_lso::write::write_to_bytes(&mut lso).unwrap_or_default();
     // Flash does not write empty LSOs to disk
-    if lso.body.is_empty() {
+    let result = if lso.body.is_empty() {
         Ok(true.into())
     } else {
         let bytes = flash_lso::write::write_to_bytes(&mut lso).unwrap_or_default();
         Ok(activation.context.storage.put(&name, &bytes).into())
-    }
+    };
+
+    deferred_error.map_or(result, Err)
 }
 
 fn get_size<'gc>(
@@ -322,7 +334,11 @@ fn get_size<'gc>(
     let data = this
         .get(istr!("data"), activation)?
         .coerce_to_object_or_bare(activation)?;
-    let mut lso = new_lso(activation, &name, data);
+    let (mut lso, deferred_error) = new_lso(activation, &name, data);
+
+    if let Some(error) = deferred_error {
+        return Err(error);
+    }
     // Flash returns 0 for empty LSOs, but the actual number of bytes (including the header) otherwise
     if lso.body.is_empty() {
         Ok(0.into())

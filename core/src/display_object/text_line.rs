@@ -11,6 +11,7 @@ use crate::display_object::{
     InteractiveObject, TDisplayObject,
 };
 use crate::events::{ClipEvent, ClipEventResult};
+use crate::font::FontLike;
 use crate::fte::TextLineValidity;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
@@ -19,6 +20,8 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
+use ruffle_render::matrix::Matrix;
+use ruffle_render::transform::Transform;
 use std::cell::Cell;
 use swf::{CharacterId, Point, Rectangle, Twips};
 
@@ -49,6 +52,9 @@ pub struct TextLineData<'gc> {
     hide_block_from_script: Cell<bool>,
 
     specified_width: Cell<f64>,
+    // Bounds of laid-out text, relative to its baseline. The backing EditText
+    // keeps a separate (possibly much larger) layout rectangle.
+    text_bounds: Cell<Rectangle<Twips>>,
 
     raw_text_length: Cell<u32>,
 
@@ -77,6 +83,7 @@ impl<'gc> TextLine<'gc> {
                 text_block: Lock::new(None),
                 hide_block_from_script: Cell::new(false),
                 specified_width: Cell::new(0.0),
+                text_bounds: Cell::new(Rectangle::default()),
                 raw_text_length: Cell::new(0),
                 begin_index: Cell::new(0),
                 end_index: Cell::new(0),
@@ -100,6 +107,7 @@ impl<'gc> TextLine<'gc> {
         self.set_hide_block_from_script(false);
 
         self.set_specified_width(0.0);
+        self.0.text_bounds.set(Rectangle::default());
         self.set_raw_text_length(0);
         self.set_begin_index(0);
         self.set_end_index(0);
@@ -148,8 +156,50 @@ impl<'gc> TextLine<'gc> {
         self.set_next_line(None, mc);
     }
 
-    pub fn measure_text(self, context: &mut UpdateContext<'gc>) -> (Twips, Twips) {
-        self.0.fallback.measure_text(context)
+    pub fn measure_text(self, _context: &mut UpdateContext<'gc>) -> (Twips, Twips) {
+        let bounds = self.0.text_bounds.get();
+        (bounds.width(), bounds.height())
+    }
+
+    /// Recalculate the intrinsic TextLine bounds following composition, without
+    /// resizing the backing EditText (which would wrap/clamp the text again).
+    pub fn update_text_bounds(self) {
+        let fallback = self.0.fallback;
+        let text = fallback.text();
+        let layout = fallback.layout();
+        let mut width = Twips::ZERO;
+        for line in layout.lines() {
+            let Some(line_text) = text.slice(line.text_range()) else {
+                continue;
+            };
+            // Flash excludes trailing whitespace from the line's measured extent.
+            let end = line.start() + line_text.trim_end().len();
+            for text_box in line.boxes_iter() {
+                let start = text_box.start();
+                if start >= end {
+                    continue;
+                }
+                if let Some((_, _, font, params)) = text_box.as_renderable_text(&text)
+                    && let Some(visible) = text.slice(start..text_box.end().min(end))
+                {
+                    width = width.max(text_box.bounds().offset_x() + font.measure(visible, params));
+                }
+            }
+        }
+        let (ascent, descent) = layout
+            .lines()
+            .first()
+            .map(|line| (line.ascent(), line.descent()))
+            .unwrap_or_default();
+        let height = layout.text_size().height().max(ascent + descent);
+        drop(layout);
+        self.0.text_bounds.set(Rectangle {
+            x_min: Twips::ZERO,
+            x_max: width,
+            y_min: -ascent,
+            y_max: height - ascent,
+        });
+        self.invalidate_cached_bitmap();
     }
 
     pub fn has_tabs(self) -> bool {
@@ -290,11 +340,30 @@ impl<'gc> TDisplayObject<'gc> for TextLine<'gc> {
     fn replace_with(self, _context: &mut UpdateContext<'gc>, _id: CharacterId) {}
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+        if !context.is_offscreen
+            && !self
+                .world_bounds(BoundsMode::Engine)
+                .intersects(&context.stage.view_bounds())
+        {
+            // Off-screen; culled
+            return;
+        }
+
+        // FTE's origin is at the baseline; a TextField starts at its padded
+        // upper left corner. Align the fallback's rendering with the FTE bounds.
+        context.transform_stack.push(&Transform {
+            matrix: Matrix::translate(
+                -EditText::GUTTER,
+                self.0.text_bounds.get().y_min - EditText::GUTTER,
+            ),
+            ..Default::default()
+        });
         self.0.fallback.render_self(context);
+        context.transform_stack.pop();
     }
 
-    fn self_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
-        self.0.fallback.self_bounds(mode)
+    fn self_bounds(self, _mode: BoundsMode) -> Rectangle<Twips> {
+        self.0.text_bounds.get()
     }
 
     fn hit_test_shape(

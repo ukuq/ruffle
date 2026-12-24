@@ -335,10 +335,16 @@ pub struct Player {
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
 
+    /// The platform of the Flash Player whose behavior we're matching.
+    platform: EmulatedPlatform,
+
     tick_mode: TickMode,
 
     run_state: RunState,
     needs_render: bool,
+    bitmap_cache_rebuilds_total: u64,
+    bitmap_cache_filtered_rebuilds: u64,
+    bitmap_cache_rebuilds_max_frame: usize,
 
     renderer: Box<dyn RenderBackend>,
     audio: Box<dyn AudioBackend>,
@@ -354,9 +360,14 @@ pub struct Player {
     rng: AvmRng,
 
     gc_arena: Rc<RefCell<GcArena>>,
+    weak_dict_prune_ticks: u32,
+    last_gc_count: usize,
 
     frame_rate: f64,
     forced_frame_rate: bool,
+    playback_speed: f64,
+    virtual_clock_base_ms: f64,
+    virtual_clock_anchor: Instant,
     actions_since_timeout_check: u32,
 
     frame_phase: FramePhase,
@@ -368,6 +379,10 @@ pub struct Player {
     /// This is how we support custom SWF framerates
     /// and compensate for small lags by "catching up" (up to MAX_FRAMES_PER_TICK).
     frame_accumulator: FloatDuration,
+    #[cfg(feature = "demo120")]
+    motion_epoch: u64,
+    #[cfg(feature = "demo120")]
+    replay: Option<crate::motion::Replay>,
     recent_run_frame_timings: VecDeque<f64>,
 
     /// Faked time passage for fooling hand-written busy-loop FPS limiters.
@@ -522,14 +537,16 @@ impl Player {
     /// that things like rendering also take time. But for now it's good enough.
     fn max_frames_per_tick(&self) -> u32 {
         const MAX_FRAMES_PER_TICK: u32 = 5;
+        let speed_cap = ((MAX_FRAMES_PER_TICK as f64 * self.playback_speed.max(1.0)).ceil() as u32)
+            .clamp(MAX_FRAMES_PER_TICK, 30);
 
         if self.recent_run_frame_timings.is_empty() {
-            5
+            speed_cap
         } else {
             let frame_time = self.frame_time(1000.0);
             let average_run_frame_time = self.recent_run_frame_timings.iter().sum::<f64>()
                 / self.recent_run_frame_timings.len() as f64;
-            ((frame_time / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
+            ((frame_time / average_run_frame_time) as u32).clamp(1, speed_cap)
         }
     }
 
@@ -554,12 +571,37 @@ impl Player {
         FloatDuration::from_millis(self.frame_time(1000.0))
     }
 
+    pub fn playback_speed(&self) -> f64 {
+        self.playback_speed
+    }
+
+    pub fn set_playback_speed(&mut self, speed: f64) {
+        let speed = if speed.is_finite() {
+            speed.clamp(0.05, 20.0)
+        } else {
+            1.0
+        };
+        if (self.playback_speed - speed).abs() < f64::EPSILON {
+            return;
+        }
+        let now = Instant::now();
+        let real_elapsed_ms = now.duration_since(self.virtual_clock_anchor).as_secs_f64() * 1000.0;
+        self.virtual_clock_base_ms += real_elapsed_ms * self.playback_speed;
+        self.virtual_clock_anchor = now;
+        self.playback_speed = speed;
+    }
+
+    pub fn effective_frame_rate(&self) -> f64 {
+        self.frame_rate * self.playback_speed
+    }
+
     pub fn tick(&mut self, dt: FloatDuration) {
         if !self.is_playing() {
             return;
         }
 
-        self.frame_accumulator += dt;
+        let scaled_dt = FloatDuration::from_millis(dt.as_millis() * self.playback_speed);
+        self.frame_accumulator += scaled_dt;
         let frame_duration = self.frame_duration();
 
         // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
@@ -567,9 +609,9 @@ impl Player {
         // due within half a tick (at most half a frame) now, so frames advance steadily.
         let early_frame_tolerance = match self.tick_mode {
             TickMode::Scheduling => FloatDuration::ZERO,
-            TickMode::ConstantRate => {
-                FloatDuration::from_millis((dt.min(frame_duration).as_millis() / 2.0).max(0.0))
-            }
+            TickMode::ConstantRate => FloatDuration::from_millis(
+                (scaled_dt.min(frame_duration).as_millis() / 2.0).max(0.0),
+            ),
         };
 
         let max_frames_per_tick = self.max_frames_per_tick();
@@ -617,20 +659,23 @@ impl Player {
         }
 
         // Adjust playback speed for next frame to stay in sync with timeline audio tracks ("stream" sounds).
-        let cur_frame_offset = self.frame_accumulator.as_millis();
-        let audio_skew = self.mutate_with_update_context(|context| {
-            context
-                .audio_manager
-                .audio_skew_time(context.audio, cur_frame_offset)
-        });
-        self.frame_accumulator += FloatDuration::from_secs(audio_skew);
+        // Skip audio skew when a custom playback speed multiplier is active so audio sync doesn't fight it.
+        if (self.playback_speed - 1.0).abs() < 1e-6 {
+            let cur_frame_offset = self.frame_accumulator.as_millis();
+            let audio_skew = self.mutate_with_update_context(|context| {
+                context
+                    .audio_manager
+                    .audio_skew_time(context.audio, cur_frame_offset)
+            });
+            self.frame_accumulator += FloatDuration::from_secs(audio_skew);
+        }
 
         self.update_sockets();
         self.update_net_connections();
         self.update_workers();
-        self.update_timers(dt);
+        self.update_timers(scaled_dt);
         self.update(|context| {
-            StreamManager::tick(context, dt);
+            StreamManager::tick(context, scaled_dt);
         });
         self.audio.tick();
     }
@@ -656,7 +701,8 @@ impl Player {
             time_til_next = time_til_next.min(FloatDuration::from_millis(time_til_next_timer));
         }
 
-        time_til_next.max(FloatDuration::ZERO).to_std()
+        let real_ms = (time_til_next.as_millis() / self.playback_speed).max(0.0);
+        FloatDuration::from_millis(real_ms).to_std()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -955,6 +1001,10 @@ impl Player {
             self.audio.pause();
         }
 
+        #[cfg(feature = "demo120")]
+        if !play_audio && self.replay.take().is_some() {
+            self.needs_render = true;
+        }
         self.run_state = state;
     }
 
@@ -1005,12 +1055,26 @@ impl Player {
     pub fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.mutate_with_update_context(|context| {
             context.renderer.set_viewport_dimensions(dimensions);
+            context
+                .library
+                .filter_stamp_cache_mut()
+                .update_budget_for_viewport(dimensions.width, dimensions.height);
             context.stage.build_matrices(context);
         });
 
         // Flash Player renders right away when the viewport is resized,
         // without waiting for the next frame.
         self.needs_render = true;
+    }
+
+    pub fn set_cache_policy(&mut self, policy: crate::cache_policy::CachePolicy) {
+        self.mutate_with_update_context(|context| {
+            context.library.set_cache_policy(policy);
+        });
+    }
+
+    pub fn cache_policy(&mut self) -> crate::cache_policy::CachePolicy {
+        self.mutate_with_update_context(|context| context.library.cache_policy())
     }
 
     pub fn set_show_menu(&mut self, show_menu: bool) {
@@ -1362,6 +1426,11 @@ impl Player {
             self.mutate_with_update_context(|context| {
                 Self::update_drag(context);
             });
+
+            #[cfg(feature = "demo120")]
+            if self.replay.is_some() && self.enter_arena(|_, root, _| root.drag_object.is_some()) {
+                self.reset_interpolation();
+            }
 
             let is_mouse_moved = prev_mouse_position != self.mouse_position;
 
@@ -2027,6 +2096,11 @@ impl Player {
             return;
         }
 
+        #[cfg(feature = "demo120")]
+        {
+            self.replay = None;
+            self.motion_epoch = self.motion_epoch.wrapping_add(1);
+        }
         self.update(|context| {
             // TODO: Is this order correct?
             run_all_phases_avm2(context);
@@ -2045,7 +2119,7 @@ impl Player {
     }
 
     pub fn render(&mut self) {
-        self.render_impl::<true>();
+        self.render_impl::<true>(false);
     }
 
     /// Does everything `render` does, except drawing the frame itself.
@@ -2054,11 +2128,59 @@ impl Player {
     /// `scrollRect` changes are applied) and bitmap caches are drawn, but the
     /// frame isn't. This is for frames that nobody looks at, like in tests.
     pub fn render_no_draw(&mut self) {
-        self.render_impl::<false>();
+        self.render_impl::<false>(false);
+    }
+
+    #[cfg(feature = "demo120")]
+    pub fn logical_frames(&self) -> u64 {
+        self.motion_epoch
+    }
+
+    #[cfg(feature = "demo120")]
+    pub fn has_intermediate_frame(&self) -> bool {
+        self.replay.is_some() && self.is_playing() && self.renderer.can_submit_extra_frame()
+    }
+
+    #[cfg(feature = "demo120")]
+    pub fn reset_interpolation(&mut self) {
+        self.replay = None;
+        self.needs_render = true;
+    }
+
+    #[cfg(feature = "demo120")]
+    fn interpolation_alpha(&self) -> f64 {
+        (self.frame_accumulator.as_millis() / self.frame_duration().as_millis().max(0.001))
+            .clamp(0.0, 1.0)
+    }
+
+    #[cfg(feature = "demo120")]
+    pub fn render_interpolated(&mut self) -> bool {
+        if !self.needs_render
+            && let Some(replay) = self.replay.as_ref()
+        {
+            let alpha = self.interpolation_alpha();
+            let commands = replay.sample(alpha);
+            self.renderer
+                .submit_frame(replay.clear, commands, Vec::new());
+            if alpha >= 1.0 {
+                self.replay = None;
+            }
+            return true;
+        }
+        self.render_impl::<true>(true);
+        false
     }
 
     #[instrument(name = "render", level = "debug", skip_all)]
-    fn render_impl<const DRAW_FRAME: bool>(&mut self) {
+    fn render_impl<const DRAW_FRAME: bool>(&mut self, _interpolate: bool) {
+        #[cfg(feature = "demo120")]
+        let mut plan = {
+            // Drop the old handles before deciding whether a BitmapCache is exclusive.
+            self.replay = None;
+            // A pending loadBytes callback only affects its own content.
+            // Bitmap swaps and reparenting reset the affected local histories.
+            _interpolate.then(|| crate::motion::MotionPlan::new(self.motion_epoch))
+        };
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2072,12 +2194,21 @@ impl Player {
 
         let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
             let stage = gc_root.stage;
+            gc_root.library.filter_stamp_cache_mut().begin_frame();
 
             let mut cache_draws = vec![];
+            let mut bitmap_cache_rebuilds_used = 0;
+            let mut bitmap_cache_filtered_rebuilds = 0;
             let mut render_context = RenderContext {
+                #[cfg(feature = "demo120")]
+                // A drag can involve arbitrary ancestors. Keep the whole scene
+                // at its authored coordinates until the drag finishes.
+                motion_sample: if gc_root.drag_object.is_none() { plan.as_mut() } else { None },
                 renderer: this.renderer.deref_mut(),
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,
+                bitmap_cache_rebuilds_used: &mut bitmap_cache_rebuilds_used,
+                bitmap_cache_filtered_rebuilds: &mut bitmap_cache_filtered_rebuilds,
                 gc_context,
                 library: &mut gc_root.library,
                 ui: this.ui.deref(),
@@ -2108,10 +2239,32 @@ impl Player {
 
             gc_root.library.sweep_font_caches();
 
+            this.bitmap_cache_rebuilds_total = this
+                .bitmap_cache_rebuilds_total
+                .saturating_add(bitmap_cache_rebuilds_used as u64);
+            this.bitmap_cache_filtered_rebuilds = this
+                .bitmap_cache_filtered_rebuilds
+                .saturating_add(bitmap_cache_filtered_rebuilds);
+            this.bitmap_cache_rebuilds_max_frame = this
+                .bitmap_cache_rebuilds_max_frame
+                .max(bitmap_cache_rebuilds_used);
             (cache_draws, commands)
         });
 
         if DRAW_FRAME {
+            #[cfg(feature = "demo120")]
+            let commands = if let Some(plan) = plan {
+                match plan.capture(background_color, commands) {
+                    Ok(replay) => {
+                        let commands = replay.sample(self.interpolation_alpha());
+                        self.replay = Some(replay);
+                        commands
+                    }
+                    Err(commands) => commands,
+                }
+            } else {
+                commands
+            };
             self.renderer
                 .submit_frame(background_color, commands, cache_draws);
         } else if !cache_draws.is_empty() {
@@ -2154,6 +2307,41 @@ impl Player {
 
     pub fn renderer(&self) -> &dyn RenderBackend {
         &*self.renderer
+    }
+
+    pub fn diagnostic_info(&self) -> String {
+        let (gc_objects, gc_debt_kb) = {
+            let arena = self.gc_arena.borrow();
+            let metrics = arena.metrics();
+            (metrics.total_gc_count(), metrics.allocation_debt() / 1024.0)
+        };
+        let ((stamp_entries, stamp_bytes, stamp_hits, stamp_misses), lib_stats) =
+            self.enter_arena(|_, gc_root, _| {
+                (
+                    gc_root.library.filter_stamp_cache().stats(),
+                    gc_root.library.memory_diagnostic_stats(),
+                )
+            });
+        format!(
+            "{} bitmap_cache_rebuilds_total={} bitmap_cache_filtered_rebuilds={} bitmap_cache_rebuilds_max_frame={} filter_stamp_entries={} filter_stamp_mb={:.1} filter_stamp_hits={} filter_stamp_misses={} gc_objects={} gc_debt_kb={:.1} movie_libraries={} movie_swf_mb={:.1} movie_chars={} movie_live_bitmaps={} movie_live_shapes={} movie_sounds={} avm2_classes={}",
+            self.renderer.diagnostic_info(),
+            self.bitmap_cache_rebuilds_total,
+            self.bitmap_cache_filtered_rebuilds,
+            self.bitmap_cache_rebuilds_max_frame,
+            stamp_entries,
+            stamp_bytes as f64 / (1024.0 * 1024.0),
+            stamp_hits,
+            stamp_misses,
+            gc_objects,
+            gc_debt_kb,
+            lib_stats.movie_libraries,
+            lib_stats.movie_swf_bytes as f64 / (1024.0 * 1024.0),
+            lib_stats.movie_characters,
+            lib_stats.live_bitmap_handles,
+            lib_stats.live_shape_handles,
+            lib_stats.movie_sounds,
+            lib_stats.avm2_class_registry,
+        )
     }
 
     pub fn renderer_mut(&mut self) -> &mut dyn RenderBackend {
@@ -2301,6 +2489,7 @@ impl Player {
             let mut update_context = UpdateContext {
                 player_version: this.player_version,
                 player_mode: this.player_mode,
+                platform: this.platform,
                 allow_networking: this.allow_networking,
                 root_swf,
                 library,
@@ -2336,6 +2525,9 @@ impl Player {
                 avm2,
                 external_interface,
                 start_time: this.start_time,
+                virtual_clock_base_ms: this.virtual_clock_base_ms,
+                virtual_clock_anchor: this.virtual_clock_anchor,
+                playback_speed: this.playback_speed,
                 update_start: Instant::now(),
                 max_execution_duration: this.max_execution_duration,
                 focus_tracker: stage.focus_tracker(),
@@ -2422,7 +2614,21 @@ impl Player {
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
         // GC
-        self.gc_arena.borrow_mut().collect_debt();
+        let (gc_count_before, gc_count_after) = {
+            let mut arena = self.gc_arena.borrow_mut();
+            let before = arena.metrics().total_gc_count();
+            arena.collect_debt();
+            let after = arena.metrics().total_gc_count();
+            (before, after)
+        };
+        self.weak_dict_prune_ticks = self.weak_dict_prune_ticks.wrapping_add(1);
+        let gc_reclaimed = gc_count_after < gc_count_before || gc_count_after < self.last_gc_count;
+        self.last_gc_count = gc_count_after;
+        if gc_reclaimed || self.weak_dict_prune_ticks.is_multiple_of(60) {
+            self.mutate_with_update_context(|context| {
+                context.avm2.prune_weak_dictionaries(context.gc());
+            });
+        }
 
         rval
     }
@@ -2647,6 +2853,7 @@ pub struct PlayerBuilder {
     player_version: Option<u8>,
     player_runtime: PlayerRuntime,
     player_mode: PlayerMode,
+    platform: EmulatedPlatform,
     tick_mode: TickMode,
     quality: StageQuality,
     page_url: Option<String>,
@@ -2707,6 +2914,7 @@ impl PlayerBuilder {
             player_version: None,
             player_runtime: PlayerRuntime::default(),
             player_mode: PlayerMode::default(),
+            platform: EmulatedPlatform::default(),
             tick_mode: TickMode::Scheduling,
             quality: StageQuality::High,
             page_url: None,
@@ -2910,6 +3118,13 @@ impl PlayerBuilder {
         self
     }
 
+    /// Configures the platform of the Flash Player whose behavior to match
+    /// where it differs between platforms (default is [`EmulatedPlatform::default`]).
+    pub fn with_platform(mut self, platform: EmulatedPlatform) -> Self {
+        self.platform = platform;
+        self
+    }
+
     /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
     pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
         self.tick_mode = mode;
@@ -3075,6 +3290,7 @@ impl PlayerBuilder {
         // Instantiate the player.
         let frame_rate = self.frame_rate.unwrap_or(12.0);
         let forced_frame_rate = self.frame_rate.is_some();
+        let start_time = Instant::now();
         let player = Arc::new_cyclic(|self_ref| {
             Mutex::new(Player {
                 // Backends
@@ -3093,10 +3309,17 @@ impl PlayerBuilder {
                 // Timing
                 frame_rate,
                 forced_frame_rate,
+                playback_speed: 1.0,
+                virtual_clock_base_ms: 0.0,
+                virtual_clock_anchor: start_time,
                 frame_phase: Default::default(),
+                #[cfg(feature = "demo120")]
+                motion_epoch: 0,
+                #[cfg(feature = "demo120")]
+                replay: None,
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
-                start_time: Instant::now(),
+                start_time,
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,
@@ -3120,6 +3343,7 @@ impl PlayerBuilder {
                 player_version,
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
+                platform: self.platform,
                 tick_mode: self.tick_mode,
                 run_state: if self.autoplay {
                     RunState::Playing
@@ -3127,6 +3351,9 @@ impl PlayerBuilder {
                     RunState::Suspended
                 },
                 needs_render: true,
+                bitmap_cache_rebuilds_total: 0,
+                bitmap_cache_filtered_rebuilds: 0,
+                bitmap_cache_rebuilds_max_frame: 0,
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
@@ -3138,7 +3365,21 @@ impl PlayerBuilder {
                 debug_ui: Default::default(),
 
                 // GC data
+                weak_dict_prune_ticks: 0,
+                last_gc_count: 0,
                 gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
+                    // Use tighter incremental pacing than gc-arena's default (sleep=0.5)
+                    // so long-running SWF sessions keep heap growth bounded without
+                    // stop-the-world stalls.
+                    gc_context.metrics().set_pacing(gc_arena::metrics::Pacing {
+                        sleep_factor: 0.25,
+                        min_sleep: 256,
+                        mark_factor: 0.06,
+                        trace_factor: 0.24,
+                        keep_factor: 0.03,
+                        drop_factor: 0.12,
+                        free_factor: 0.18,
+                    });
                     Self::create_gc_root(
                         gc_context,
                         player_version,
@@ -3337,6 +3578,23 @@ pub enum PlayerMode {
     Debug,
 }
 
+/// The platform of the Flash Player whose behavior to match where it
+/// differs between platforms.
+///
+/// It lets Ruffle emulate the Flash Player of other platforms. It's not meant
+/// to make Ruffle depend on the platform it runs on, so it should virtually
+/// never be set from the host OS or the build target.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum EmulatedPlatform {
+    /// The default, as most content was made for Flash Player for Windows.
+    #[default]
+    Windows,
+    Linux,
+    Macos,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TickMode {
     /// The frontend ticks when `Player::time_til_next_frame` says to.
@@ -3377,5 +3635,36 @@ mod frame_pacing_tests {
                 .chunks(2)
                 .all(|pair| pair == [0, 1])
         );
+    }
+
+    #[test]
+    fn playback_speed_scales_frames_and_next_frame_delay() {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(20.0))
+            .with_tick_mode(TickMode::Scheduling)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+
+        // At 0.5x (effective 10 fps), a 50ms real tick should not advance a full 50ms frame yet.
+        player.set_playback_speed(0.5);
+        assert_eq!(player.effective_frame_rate(), 10.0);
+        player.recent_run_frame_timings.clear();
+        player.tick(FloatDuration::from_millis(50.0));
+        assert_eq!(player.recent_run_frame_timings.len(), 0);
+        assert_eq!(player.time_til_next_frame(), Duration::from_millis(50));
+
+        // Another 50ms real tick completes the single frame.
+        player.tick(FloatDuration::from_millis(50.0));
+        assert_eq!(player.recent_run_frame_timings.len(), 1);
+
+        // At 5x (effective 100 fps), a 50ms real tick should advance 5 frames.
+        player.set_playback_speed(5.0);
+        assert_eq!(player.effective_frame_rate(), 100.0);
+        player.recent_run_frame_timings.clear();
+        player.tick(FloatDuration::from_millis(50.0));
+        assert_eq!(player.recent_run_frame_timings.len(), 5);
+        assert_eq!(player.time_til_next_frame(), Duration::from_millis(10));
     }
 }

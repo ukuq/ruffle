@@ -53,6 +53,7 @@ export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     allowNetworking: NetworkingAccessMode.All,
     openInNewTab: null,
     socketProxy: [],
+    httpProxy: [],
     fontSources: [],
     defaultFonts: {},
     credentialAllowList: [],
@@ -60,6 +61,6 @@ export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     gamepadButtonMapping: {},
     urlRewriteRules: [],
     scrollingBehavior: ScrollingBehavior.Smart,
-    deviceFontRenderer: DeviceFontRenderer.Embedded,
+    deviceFontRenderer: DeviceFontRenderer.Canvas,
     backgroundExecutionMode: BackgroundExecutionMode.MainThread,
 };

@@ -11,6 +11,15 @@ pub trait FontRenderer: std::fmt::Debug {
 
     fn render_glyph(&self, character: char) -> Option<Glyph>;
 
+    fn render_glyph_with_variation(
+        &self,
+        character: char,
+        variation: Option<char>,
+    ) -> Option<Glyph> {
+        let _ = variation;
+        self.render_glyph(character)
+    }
+
     fn calculate_kerning(&self, left: char, right: char) -> Twips;
 
     fn atlases(&self) -> Option<&FontAtlases> {
@@ -30,11 +39,11 @@ type CacheMap<K, V> = RefCell<fnv::FnvHashMap<K, CachedValue<V>>>;
 pub struct FontRendererGlyphSource {
     font_renderer: Box<dyn FontRenderer>,
 
-    /// Maps Unicode code points to glyphs rendered by the renderer.
-    glyph_cache: CacheMap<u16, Option<Glyph>>,
+    /// Maps Unicode code points (and optional variation selector) to glyphs rendered by the renderer.
+    glyph_cache: CacheMap<(char, Option<char>), Option<Glyph>>,
 
     /// Maps Unicode pairs to kerning provided by the renderer.
-    kerning_cache: CacheMap<(u16, u16), Twips>,
+    kerning_cache: CacheMap<(char, char), Twips>,
 
     sweep_caches: Cell<bool>,
     sweep_count: Cell<usize>,
@@ -80,14 +89,23 @@ impl FontRendererGlyphSource {
     }
 
     pub fn get_by_code_point(&self, code_point: char) -> Option<GlyphRef<'_>> {
-        let character = code_point;
-        let code_point = code_point as u16;
+        self.get_by_code_point_with_variation(code_point, None)
+    }
+
+    pub fn get_by_code_point_with_variation(
+        &self,
+        code_point: char,
+        variation: Option<char>,
+    ) -> Option<GlyphRef<'_>> {
+        let key = (code_point, variation);
 
         let mut cache = self.glyph_cache.borrow_mut();
-        let entry = cache.entry(code_point).or_insert_with(|| {
+        let entry = cache.entry(key).or_insert_with(|| {
             self.sweep_caches.set(true);
             CachedValue {
-                value: self.font_renderer.render_glyph(character),
+                value: self
+                    .font_renderer
+                    .render_glyph_with_variation(code_point, variation),
                 used: false,
             }
         });
@@ -95,7 +113,7 @@ impl FontRendererGlyphSource {
         drop(cache);
 
         let glyph = Ref::filter_map(self.glyph_cache.borrow(), |v| {
-            v.get(&code_point).and_then(|entry| entry.value.as_ref())
+            v.get(&key).and_then(|entry| entry.value.as_ref())
         })
         .ok();
 
@@ -103,12 +121,8 @@ impl FontRendererGlyphSource {
     }
 
     pub fn get_kerning_offset(&self, left: char, right: char) -> Twips {
-        let (Ok(left_cp), Ok(right_cp)) = (left.try_into(), right.try_into()) else {
-            return Twips::ZERO;
-        };
-
         let mut cache = self.kerning_cache.borrow_mut();
-        let entry = cache.entry((left_cp, right_cp)).or_insert_with(|| {
+        let entry = cache.entry((left, right)).or_insert_with(|| {
             self.sweep_caches.set(true);
             CachedValue {
                 value: self.font_renderer.calculate_kerning(left, right),

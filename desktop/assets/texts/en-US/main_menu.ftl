@@ -24,6 +24,7 @@ controls-menu-suspend = Suspend
 controls-menu-resume = Resume
 controls-menu-step-once = Step Once
 controls-menu-volume = Volume controls
+controls-menu-speed = Speed
 
 help-menu = Help
 help-menu-join-discord = Join Discord

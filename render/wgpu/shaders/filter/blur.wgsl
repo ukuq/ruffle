@@ -21,6 +21,12 @@ struct Filter {
     // These control the fused sampling of the last pixel pair.
     last_offset: f32,
     last_weight: f32,
+
+    // Inclusive clamped UV rectangle within the logical subregion of a bucketed texture.
+    uv_min_x: f32,
+    uv_min_y: f32,
+    uv_max_x: f32,
+    uv_max_y: f32,
 }
 
 @group(0) @binding(0) var texture: texture_2d<f32>;
@@ -43,11 +49,13 @@ fn main_vertex(in: filter__VertexInput) -> filter__VertexOutput {
 @fragment
 fn main_fragment(in: filter__VertexOutput) -> @location(0) vec4<f32> {
     let direction = vec2<f32>(filter_args.dir_x, filter_args.dir_y);
+    let uv_min = vec2<f32>(filter_args.uv_min_x, filter_args.uv_min_y);
+    let uv_max = vec2<f32>(filter_args.uv_max_x, filter_args.uv_max_y);
 
     var total = vec4<f32>(0.0);
 
     // The first (potentially fractional) pixel, to the left of the trivial pixel pairs.
-    total += textureSample(texture, texture_sampler, in.uv - direction) * filter_args.first_weight;
+    total += textureSample(texture, texture_sampler, clamp(in.uv - direction, uv_min, uv_max)) * filter_args.first_weight;
 
     var center = vec4<f32>();
     for (var i = 0.5; i < filter_args.m2; i += 2.0) {
@@ -56,12 +64,12 @@ fn main_fragment(in: filter__VertexOutput) -> @location(0) vec4<f32> {
         // The +0.5 offset is baked right into i. This doesn't affect the
         // iteration (which has a granularity of 2.0, and is open-ended),
         // but saves an addition here in the loop body.
-        center += textureSample(texture, texture_sampler, in.uv + direction * i);
+        center += textureSample(texture, texture_sampler, clamp(in.uv + direction * i, uv_min, uv_max));
     }
     total += center * 2.0;
 
     // The last pixel pair, the second of which may have fractional weight, sampled together.
-    let last_location = in.uv + direction * (filter_args.m2 + filter_args.last_offset);
+    let last_location = clamp(in.uv + direction * (filter_args.m2 + filter_args.last_offset), uv_min, uv_max);
     total += textureSample(texture, texture_sampler, last_location) * filter_args.last_weight;
 
     // The sum of every weight is full_size.

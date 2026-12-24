@@ -17,6 +17,9 @@ pub struct Shaders {
     pub copy_shader: wgpu::ShaderModule,
     pub alpha_mask_shader: wgpu::ShaderModule,
     pub blend_shaders: EnumMap<ComplexBlend, wgpu::ShaderModule>,
+    pub direct_blend_color_shader: wgpu::ShaderModule,
+    pub direct_blend_gradient_shader: wgpu::ShaderModule,
+    pub direct_blend_bitmap_shader: wgpu::ShaderModule,
     pub color_matrix_filter: wgpu::ShaderModule,
     pub blur_filter: wgpu::ShaderModule,
     pub glow_filter: wgpu::ShaderModule,
@@ -94,6 +97,24 @@ impl Shaders {
             ComplexBlend::Overlay => make_shader(device, "blend/overlay.wgsl", include_str!("../shaders/blend/overlay.wgsl"), max_transforms),
             ComplexBlend::HardLight => make_shader(device, "blend/hardlight.wgsl", include_str!("../shaders/blend/hardlight.wgsl"), max_transforms),
         };
+        let direct_blend_color_shader = make_shader(
+            device,
+            "blend/direct_color.wgsl",
+            include_str!("../shaders/blend/direct_color.wgsl"),
+            max_transforms,
+        );
+        let direct_blend_gradient_shader = make_shader(
+            device,
+            "blend/direct_gradient.wgsl",
+            include_str!("../shaders/blend/direct_gradient.wgsl"),
+            max_transforms,
+        );
+        let direct_blend_bitmap_shader = make_shader(
+            device,
+            "blend/direct_bitmap.wgsl",
+            include_str!("../shaders/blend/direct_bitmap.wgsl"),
+            max_transforms,
+        );
 
         Self {
             color_shader,
@@ -102,6 +123,9 @@ impl Shaders {
             copy_shader,
             alpha_mask_shader,
             blend_shaders,
+            direct_blend_color_shader,
+            direct_blend_gradient_shader,
+            direct_blend_bitmap_shader,
             color_matrix_filter,
             blur_filter,
             glow_filter,

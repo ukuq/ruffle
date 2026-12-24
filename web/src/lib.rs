@@ -37,7 +37,7 @@ use url::Url;
 use wasm_bindgen::convert::FromWasmAbi;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    AddEventListenerOptions, ClipboardEvent, Element, ErrorEvent, EventTarget, FocusEvent,
+    AddEventListenerOptions, ClipboardEvent, Element, ErrorEvent, Event, EventTarget, FocusEvent,
     Gamepad as WebGamepad, GamepadButton as WebGamepadButton, HtmlCanvasElement, HtmlElement,
     KeyboardEvent, Node, PageTransitionEvent, PointerEvent, ShadowRoot, WebGlContextEvent,
     WheelEvent, Window,
@@ -132,8 +132,8 @@ struct RuffleInstance {
     mouse_down_callback: Option<JsCallback<PointerEvent>>,
     mouse_up_callback: Option<JsCallback<PointerEvent>>,
     mouse_wheel_callback: Option<JsCallback<WheelEvent>>,
-    key_down_callback: Option<JsCallback<KeyboardEvent>>,
-    key_up_callback: Option<JsCallback<KeyboardEvent>>,
+    key_down_callback: Option<JsCallback<Event>>,
+    key_up_callback: Option<JsCallback<Event>>,
     paste_callback: Option<JsCallback<ClipboardEvent>>,
     pageshow_callback: Option<JsCallback<PageTransitionEvent>>,
     pagehide_callback: Option<JsCallback<PageTransitionEvent>>,
@@ -214,6 +214,12 @@ pub struct SocketProxy {
     host: String,
     port: u16,
 
+    proxy_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpProxy {
+    origin: String,
     proxy_url: String,
 }
 
@@ -769,7 +775,12 @@ impl RuffleHandle {
                 &window,
                 "keydown",
                 false,
-                move |js_event: KeyboardEvent| {
+                move |js_event: Event| {
+                    // Pages can dispatch plain `Event`s with this name.
+                    let Ok(js_event) = js_event.dyn_into::<KeyboardEvent>() else {
+                        return;
+                    };
+
                     let _ = ruffle.with_instance(|instance| {
                         if instance.has_focus {
                             let mut paste_event = false;
@@ -838,7 +849,12 @@ impl RuffleHandle {
                 &window,
                 "keyup",
                 false,
-                move |js_event: KeyboardEvent| {
+                move |js_event: Event| {
+                    // Pages can dispatch plain `Event`s with this name.
+                    let Ok(js_event) = js_event.dyn_into::<KeyboardEvent>() else {
+                        return;
+                    };
+
                     let _ = ruffle.with_instance(|instance| {
                         if instance.has_focus {
                             let _ = instance.with_core_mut(|core| {
