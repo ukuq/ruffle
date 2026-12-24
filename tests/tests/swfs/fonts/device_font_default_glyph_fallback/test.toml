@@ -1,0 +1,36 @@
+num_ticks = 1
+
+[fonts.a]
+family = "TestFontA"
+path = "TestFontA.ttf"
+
+[fonts.b]
+family = "TestFontB"
+path = "TestFontB.ttf"
+
+[subtests.embedded.font_sorts.a]
+family = "TestFontA"
+sort = ["a", "b"]
+
+[subtests.embedded.default_fonts]
+sans = ["TestFontA"]
+
+[subtests.embedded.player_options]
+device_font_renderer = "embedded"
+
+[subtests.freetype.font_sorts.a]
+family = "TestFontA"
+sort = ["a", "b"]
+
+[subtests.freetype.default_fonts]
+sans = ["TestFontA"]
+
+[subtests.freetype.player_options]
+device_font_renderer = "freetype"
+
+# Preserve master1's existing multi-family fallback even without backend sorting.
+[subtests.configured_list.default_fonts]
+sans = ["TestFontA", "TestFontB"]
+
+[subtests.configured_list.player_options]
+device_font_renderer = "embedded"

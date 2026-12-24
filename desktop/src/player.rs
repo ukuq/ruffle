@@ -319,6 +319,7 @@ impl ActivePlayer {
         }
 
         let (notification_sender, notification_recv) = async_channel::unbounded();
+        let font_locale = preferences.language();
 
         let event_loop2 = event_loop.clone();
         tokio::spawn(async move {
@@ -411,6 +412,10 @@ impl ActivePlayer {
                         "Tinos".into(),
                         "Liberation Serif".into(),
                         "DejaVu Serif".into(),
+                        #[cfg(target_os = "macos")]
+                        "Songti SC".into(),
+                        #[cfg(target_os = "macos")]
+                        "Songti TC".into(),
                         "SimSun".into(),
                         "NSimSun".into(),
                         "Noto Serif CJK SC".into(),
@@ -424,25 +429,17 @@ impl ActivePlayer {
                 DefaultFont::Sans,
                 available_default_fonts(
                     &font_database,
-                    vec![
-                        "Arial".into(),
-                        "Arimo".into(),
-                        "Liberation Sans".into(),
-                        "DejaVu Sans".into(),
-                        "Microsoft YaHei".into(),
-                        "Microsoft YaHei UI".into(),
-                        "SimHei".into(),
-                        "SimSun".into(),
-                        "Noto Sans CJK SC".into(),
-                        "Source Han Sans SC".into(),
-                        "Noto Sans CJK".into(),
-                        "Source Han Sans".into(),
-                        "Microsoft JhengHei".into(),
-                        "Segoe UI Emoji".into(),
-                        "Segoe UI Symbol".into(),
-                        "Noto Color Emoji".into(),
-                        "Apple Color Emoji".into(),
-                    ],
+                    ["Arial", "Arimo", "Liberation Sans", "DejaVu Sans"]
+                        .into_iter()
+                        .chain(crate::backends::default_chinese_font_families(&font_locale))
+                        .chain([
+                            "Segoe UI Emoji",
+                            "Segoe UI Symbol",
+                            "Noto Color Emoji",
+                            "Apple Color Emoji",
+                        ])
+                        .map(str::to_owned)
+                        .collect(),
                 ),
             );
             player_lock.set_default_font(
@@ -454,6 +451,12 @@ impl ActivePlayer {
                         "Cousine".into(),
                         "Liberation Mono".into(),
                         "DejaVu Sans Mono".into(),
+                        #[cfg(target_os = "macos")]
+                        "Menlo".into(),
+                        #[cfg(target_os = "macos")]
+                        "PingFang SC".into(),
+                        #[cfg(target_os = "macos")]
+                        "PingFang TC".into(),
                         "NSimSun".into(),
                         "SimSun".into(),
                         "DengXian".into(),
@@ -473,7 +476,11 @@ impl ActivePlayer {
                         "Microsoft YaHei".into(),     // Windows Chinese fallback
                         "SimHei".into(),              // Windows Chinese fallback
                         "Noto Sans CJK SC".into(),    // Linux Chinese fallback
-                        "Arial Unicode MS".into(),    // Mac fallback
+                        #[cfg(target_os = "macos")]
+                        "PingFang SC".into(),
+                        #[cfg(target_os = "macos")]
+                        "PingFang TC".into(),
+                        "Arial Unicode MS".into(), // Mac fallback
                     ],
                 ),
             );
@@ -488,6 +495,10 @@ impl ActivePlayer {
                         "NSimSun".into(),          // Windows Chinese fallback
                         "SimSun".into(),           // Windows Chinese fallback
                         "Noto Sans CJK SC".into(), // Linux Chinese fallback
+                        #[cfg(target_os = "macos")]
+                        "PingFang SC".into(),
+                        #[cfg(target_os = "macos")]
+                        "PingFang TC".into(),
                         "Arial Unicode MS".into(), // Mac fallback
                     ],
                 ),

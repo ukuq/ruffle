@@ -1,3 +1,8 @@
+mod font_lookup;
+use font_lookup::find_device_font;
+
+pub(crate) mod cjk_fonts;
+
 use crate::cli::OpenUrlMode;
 use crate::custom_event::RuffleEvent;
 use crate::gui::dialogs::message_dialog::MessageDialogConfiguration;
@@ -6,7 +11,7 @@ use crate::preferences::GlobalPreferences;
 use anyhow::{Error, Result, anyhow};
 use chrono::{DateTime, Utc};
 use egui_winit::clipboard::Clipboard;
-use fontdb::{FaceInfo, Family};
+use fontdb::FaceInfo;
 use rfd::{
     AsyncFileDialog, FileHandle, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel,
 };
@@ -330,41 +335,8 @@ impl UiBackend for DesktopUiBackend {
         let name = &query.name;
         let is_bold = query.is_bold;
         let is_italic = query.is_italic;
-        let lowercase_name = query.lowercase_name.as_str();
 
-        let weight = if is_bold {
-            fontdb::Weight::BOLD
-        } else {
-            fontdb::Weight::NORMAL
-        };
-        let style = if is_italic {
-            fontdb::Style::Italic
-        } else {
-            fontdb::Style::Normal
-        };
-
-        // fontdb's `query` is case-sensitive; resolve the canonical family name
-        // case-insensitively (first match) and re-query so fontdb still selects
-        // weight/style. Always resolving case-insensitively avoids order-dependent
-        // picks when case-duplicate fonts are installed.
-        let canonical = self.font_database.faces().find_map(|face| {
-            face.families
-                .iter()
-                .find(|(fam, _)| fam.to_lowercase() == lowercase_name)
-                .map(|(fam, _)| fam.clone())
-        });
-        let id = canonical.and_then(|canon| {
-            if canon.as_str() != name.as_str() {
-                tracing::info!("Device font \"{name}\" matched case-insensitively to \"{canon}\"");
-            }
-            let query = fontdb::Query {
-                families: &[Family::Name(&canon)],
-                weight,
-                style,
-                ..Default::default()
-            };
-            self.font_database.query(&query)
-        });
+        let id = find_device_font(&self.font_database, name, is_bold, is_italic);
 
         // It'd be nice if we can get the full list of candidates... Feature request?
         if let Some(id) = id
@@ -393,14 +365,22 @@ impl UiBackend for DesktopUiBackend {
         query: &FontQuery,
         register: &mut dyn FnMut(FontDefinition),
     ) -> Vec<FontQuery> {
-        cfg_select! {
+        let fonts = cfg_select! {
             all(unix, feature = "fontconfig") => {
                 fontconfig::sort_device_fonts(query, register, self.device_font_renderer, &self.font_atlases)
                     .inspect_err(|err| tracing::error!("Cannot sort device fonts: {err}"))
                     .unwrap_or_default()
             }
             _ => Vec::new(),
+        };
+
+        // Windows has no Fontconfig, and on macOS it is optional (the distributed
+        // build loads it dynamically). Use installed CJK fonts in that case.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if fonts.is_empty() {
+            return self.sort_native_device_fonts(query, register);
         }
+        fonts
     }
 
     // Unused on desktop
@@ -466,6 +446,52 @@ impl UiBackend for DesktopUiBackend {
     }
 
     fn close_file_dialog(&mut self) {}
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl DesktopUiBackend {
+    fn sort_native_device_fonts(
+        &self,
+        query: &FontQuery,
+        register: &mut dyn FnMut(FontDefinition),
+    ) -> Vec<FontQuery> {
+        #[cfg(target_os = "macos")]
+        let platform = cjk_fonts::Platform::MacOs;
+        #[cfg(target_os = "windows")]
+        let platform = cjk_fonts::Platform::Windows;
+        let candidates = cjk_fonts::device_font_candidates(
+            &self.font_database,
+            &query.name,
+            query.is_bold,
+            query.is_italic,
+            &self.preferences.language(),
+            platform,
+        );
+        let mut result = Vec::new();
+        for (name, id) in candidates {
+            let Some(face) = self.font_database.face(id) else {
+                continue;
+            };
+            match load_fontdb_font(
+                name.clone(),
+                face,
+                self.device_font_renderer,
+                &self.font_atlases,
+            ) {
+                Ok(definition) => {
+                    register(definition);
+                    result.push(FontQuery::new(
+                        query.font_type,
+                        name,
+                        face.weight > fontdb::Weight::NORMAL,
+                        face.style != fontdb::Style::Normal,
+                    ));
+                }
+                Err(error) => tracing::error!("Error loading native fallback device font: {error}"),
+            }
+        }
+        result
+    }
 }
 
 fn load_font_from_file(

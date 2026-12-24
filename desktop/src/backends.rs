@@ -9,3 +9,5 @@ pub use navigator::DesktopNavigatorInterface;
 pub use navigator::PathAllowList;
 pub use ui::DesktopUiBackend;
 pub use ui::DeviceFontRenderer;
+
+pub(crate) use ui::cjk_fonts::{default_chinese_font_families, is_traditional_chinese};

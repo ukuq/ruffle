@@ -645,6 +645,26 @@ impl<'gc> Library<'gc> {
             }
         }
 
+        // Keep the configured default faces (and the first face's metrics),
+        // then append backend-provided glyph fallbacks. Do not use
+        // get_or_sort_device_fonts here: that path itself appends default sans.
+        if let Some(primary) = result.first() {
+            let query = FontQuery::new(
+                FontType::Device,
+                primary.descriptor().name().to_owned(),
+                is_bold,
+                is_italic,
+            );
+            for font in self.backend_sorted_device_fonts(&query, ui, renderer, gc_context) {
+                if !result
+                    .iter()
+                    .any(|existing| existing.descriptor() == font.descriptor())
+                {
+                    result.push(font);
+                }
+            }
+        }
+
         self.default_font_cache
             .insert((name, is_bold, is_italic), result.clone());
         result
@@ -708,7 +728,7 @@ impl<'gc> Library<'gc> {
         self.device_fonts.find(&query)
     }
 
-    fn sort_device_fonts(
+    fn backend_sorted_device_fonts(
         &mut self,
         query: &FontQuery,
         ui: &dyn UiBackend,
@@ -720,10 +740,20 @@ impl<'gc> Library<'gc> {
             self.register_device_font(gc_context, renderer, definition)
         });
 
-        let fonts: Vec<Font<'gc>> = fonts
+        fonts
             .iter()
             .filter_map(|font_query| self.device_fonts.get(font_query))
-            .collect();
+            .collect()
+    }
+
+    fn sort_device_fonts(
+        &mut self,
+        query: &FontQuery,
+        ui: &dyn UiBackend,
+        renderer: &mut dyn RenderBackend,
+        gc_context: &Mutation<'gc>,
+    ) -> Vec<Font<'gc>> {
+        let fonts = self.backend_sorted_device_fonts(query, ui, renderer, gc_context);
 
         if !fonts.is_empty() {
             return self.with_default_sans_fallbacks(

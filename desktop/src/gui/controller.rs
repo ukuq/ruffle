@@ -809,17 +809,17 @@ pub fn load_system_fonts(
     let is_ja = lang == "ja";
     let is_ko = lang == "ko";
     let is_zh = lang == "zh";
-    let is_sc = is_zh && locale.to_string().as_str() == "zh-CN";
-    let is_tc = is_zh && !is_sc;
+    let is_tc = crate::backends::is_traditional_chinese(&locale);
+    let is_sc = is_zh && !is_tc;
 
     let mut queries: PrioritizedQueries = Vec::new();
 
     // The main font
     queries.push((1, vec![Family::SansSerif]));
 
-    // Pan-CJK fonts
+    // Pan-CJK fonts. For Chinese locales, prefer the regional faces below.
     queries.push((
-        2,
+        if is_zh { 3 } else { 2 },
         vec![
             Family::Name("Noto Sans CJK"),      // Open font
             Family::Name("Source Han Sans"),    // Open font, same as Noto Sans CJK
@@ -850,14 +850,29 @@ pub fn load_system_fonts(
 
     // Chinese Simplified
     queries.push((
-        3 + if is_sc { 0 } else { 1 },
-        vec![Family::Name("Noto Sans CJK SC")], // Open font
+        if is_sc { 2 } else { 4 },
+        vec![
+            Family::Name("PingFang SC"),      // macOS
+            Family::Name("Heiti SC"),         // macOS
+            Family::Name("Microsoft YaHei"),  // Windows
+            Family::Name("SimHei"),           // Windows
+            Family::Name("Noto Sans CJK SC"), // Open font
+            Family::Name("Source Han Sans SC"),
+            Family::Name("Songti SC"),
+        ],
     ));
 
     // Chinese Traditional
     queries.push((
-        3 + if is_tc { 0 } else { 1 },
-        vec![Family::Name("Noto Sans CJK TC")], // Open font
+        if is_tc { 2 } else { 4 },
+        vec![
+            Family::Name("PingFang TC"),        // macOS
+            Family::Name("Heiti TC"),           // macOS
+            Family::Name("Microsoft JhengHei"), // Windows
+            Family::Name("Noto Sans CJK TC"),   // Open font
+            Family::Name("Source Han Sans TC"),
+            Family::Name("Songti TC"),
+        ],
     ));
 
     // Hebrew
